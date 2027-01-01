@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner-still.webp">
-    <img src="assets/banner.webp" alt="Handoff. Claude shares the work, so its own limit lasts. Four desk lamps in a dark office: Claude's lamp passes a sheet of work to Codex, OpenCode and Antigravity, and each one lights up as it arrives." width="100%">
+    <img src="assets/banner.webp" alt="Handoff. Claude shares the work, so its own limit lasts. Four small characters stand on a desk. Claude throws one job each to Codex, OpenCode and Antigravity. They do them, each in their own way, and throw them back with a tick." width="100%">
   </picture>
 </h1>
 
@@ -28,15 +28,17 @@
   <a href="#if-something-isnt-right">Help</a>
 </p>
 
-<img src="assets/session.jpg" alt="A real session. Claude Code on the left was asked for two reviews. Codex reviewed cart.py and OpenCode reviewed prices.py, each in its own pane on the right. Claude then checked their findings and gave a short list." width="100%">
+Codex, Antigravity and OpenCode all come with free limits. If you spend your day in Claude Code, those mostly sit there unused, while every side job eats into your Claude limit. Handoff puts the free ones to work and keeps Claude for the main thing.
 
-<p align="center"><sub>A real session: two reviews, done by Codex and OpenCode. Claude checked them, and disagreed with one.</sub></p>
+https://github.com/user-attachments/assets/8442adb7-ae92-4576-b237-66f04fece1e4
+
+<p align="center"><sub>An invented API falls over under load. Claude splits up the job, and when Antigravity runs out, the other two carry it.</sub></p>
 
 <table>
-  <tr><td nowrap><b>You can watch</b></td><td>Each job opens in the worker's own app, in a window or tmux pane, and you can type to it.</td></tr>
-  <tr><td nowrap><b>Jobs spread out</b></td><td>Three jobs at once become one Codex, one Antigravity and one OpenCode, not three of the same.</td></tr>
-  <tr><td nowrap><b>It moves on</b></td><td>If a worker runs out partway, another one carries on. When all are out, Claude uses its own subagents as usual.</td></tr>
-  <tr><td nowrap><b>Workers stay at their desk</b></td><td>They can change the project and temporary files, but not the rest of your computer, and they can't commit or push in your project.</td></tr>
+  <tr><td width="30%"><b>You can watch</b></td><td>Each job opens in the worker's own app, in a window or tmux pane, and you can type to it.</td></tr>
+  <tr><td width="30%"><b>Jobs spread out</b></td><td>Three jobs at once become one Codex, one Antigravity and one OpenCode, not three of the same.</td></tr>
+  <tr><td width="30%"><b>It moves on</b></td><td>If a worker runs out partway, another one carries on. When all are out, Claude uses its own subagents as usual.</td></tr>
+  <tr><td width="30%"><b>Workers stay at their desk</b></td><td>They can change the project and temporary files, but not the rest of your computer, and they can't commit or push in your project.</td></tr>
 </table>
 
 ## Install
@@ -144,7 +146,19 @@ To use it from your own terminal too, clone this repo and run `bin/handoff --hel
 
 ## How it works
 
-<img src="assets/how-it-works.jpg" alt="Claude has work to share and writes a brief instead of starting a subagent. It goes to whoever is free. They do it in their own app. Claude checks it. If one runs out, another takes over. If everyone is out, Claude uses its own subagent." width="100%">
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="assets/step-1.webp" alt="Claude stands by three briefs called Gateway, Queue and Database. Glowing lines link each one to the piles of code it covers." width="100%"><br><b>Claude has work to share</b><br>It writes a brief instead of starting a subagent.</td>
+    <td width="50%" valign="top"><img src="assets/step-2.webp" alt="Codex has 60% left, OpenCode is free and Antigravity has 12% left. Each has one brief." width="100%"><br><b>It goes to whoever is free</b><br>One job each before anyone gets a second.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="assets/step-3.webp" alt="Four windows side by side. Claude runs the tests, Codex follows a request through a map of the system, OpenCode types a fix and Antigravity reads pages floating around it." width="100%"><br><b>They do it in their own app</b><br>You can watch, and type to them.</td>
+    <td width="50%" valign="top"><img src="assets/step-4.webp" alt="Claude goes along a board of findings. The real ones get a green tick, the others a red cross and then the bin." width="100%"><br><b>Claude checks it</b><br>Then you get one answer.</td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top"><img src="assets/step-5.webp" alt="Antigravity is asleep on the heads of OpenCode and Codex, who carry on and lift the last part into place." width="100%"><br><b>If one runs out, another takes over</b><br>If everyone is out, Claude uses its own subagent.</td>
+  </tr>
+</table>
 
 - **A hook** stops Claude's own subagent calls while a worker has limit left, and tells Claude what to do instead. If anything goes wrong in the hook, the call goes through.
 - **`bin/handoff`** picks the worker, starts its app, follows the app's own session record, and prints the final report for Claude.
@@ -174,5 +188,5 @@ The tests use stand-ins for the three workers, so they need no accounts and use 
 
 <p align="center">
   <img src="assets/logo.png" alt="" width="72"><br>
-  <sub><a href="LICENSE">MIT licensed</a>. Not affiliated with Anthropic, OpenAI, Google or OpenCode.<br>The Codex, Antigravity and OpenCode names and logos belong to their owners.</sub>
+  <sub><a href="LICENSE">MIT licensed</a>. Not affiliated with Anthropic, OpenAI, Google or OpenCode.<br>Their names and logos, and Claude's mascot, belong to them.</sub>
 </p>
