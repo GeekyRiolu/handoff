@@ -1,0 +1,12 @@
+{
+  "name": "handoff",
+  "description": "Send Claude Code's subagent work to your free Codex, Antigravity and OpenCode limits.",
+  "owner": { "name": "GeekyRiolu" },
+  "plugins": [
+    {
+      "name": "handoff",
+      "source": "./",
+      "description": "Save your Claude usage. Subagent work goes to your free Codex, Antigravity and OpenCode limits first, each in its own app where you can watch."
+    }
+  ]
+}

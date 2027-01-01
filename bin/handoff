@@ -1,0 +1,1143 @@
+#!/usr/bin/env python3
+"""Give a job to Codex, Antigravity or OpenCode instead of a Claude subagent.
+
+  handoff brief.md              do the job in the current folder (may edit files)
+  handoff --read-only brief.md  research or review only, can't change files
+  handoff --resume ID brief.md  follow up with the same worker (the ID is printed after each job)
+  handoff --status              what each worker has left
+  handoff --doctor              check the setup
+  handoff --config [KEY=VALUE]  show or change settings
+  handoff < brief.md            the brief can also come from stdin
+
+Options: --to codex|agy|opencode, --dir FOLDER, --minutes N (default 45), --no-window
+Exit codes: 0 done, 75 no worker can take it (use a Claude subagent), 1 they failed.
+
+Jobs running at the same time are spread out: one on each worker that has limit left before any gets
+a second, then whichever has the most left. If a worker runs out partway, the job moves to another.
+
+Each job opens in the worker's own app, in a window or tmux pane, where you can watch and type to it.
+It closes a while after the job ends, unless you're in it or carried on talking. Where no window can
+be opened, the job runs in the background.
+
+Files, all optional, in ~/.config/handoff:
+  config.json       settings, changed with --config
+  skip              folders that are never handed off, one per line
+  opencode-models   your own ranking of OpenCode's free models, used ahead of the built-in one
+"""
+import argparse
+import contextlib
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import select
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    sys.exit("handoff needs Linux or macOS. On Windows, use it inside WSL.")
+
+HOME = Path.home()
+MAC = sys.platform == "darwin"
+SELF = Path(__file__).resolve()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "handoff"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "handoff"
+OPENCODE_DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "opencode"
+WORKERS = {"codex": "Codex", "agy": "Antigravity", "opencode": "OpenCode"}
+SETTINGS = {
+    "window": ("auto", ("auto", "off"), "open each job in a window or tmux pane, or work in the background"),
+    "trust": ("ask", ("ask", "always"), "let Codex and Antigravity ask before working in a new folder, or trust every folder"),
+    "sandbox": ("required", ("required", "optional"), "only use Antigravity and OpenCode where handoff can sandbox them, or use them anyway"),
+    "redirect": ("on", ("on", "off"), "stop Claude's own subagents while a worker has limit left"),
+    "effort": ("medium", ("low", "medium", "high"), "how hard the workers think"),
+    "codex": ("on", ("on", "off"), "use Codex"),
+    "agy": ("on", ("on", "off"), "use Antigravity"),
+    "opencode": ("on", ("on", "off"), "use OpenCode"),
+}
+STAY = 60             # seconds a window stays open after its job ends
+STAY_BLIND = 300      # the same, where handoff can't tell whether you're using the window
+BESIDE = 2            # worker windows next to your session; more go elsewhere
+UNANSWERED = 60       # seconds to wait for you to answer an app's first question before doing the job in the background
+QUIET = 180           # seconds without news before checking whether the limit ran out
+FULL = 0.99           # share of a limit that counts as used up
+FRESH = 10 * 60       # seconds a limit reading stays good
+# OpenCode's free use has no meter, so it's judged by which models answer. Each job in the last day
+# counts as 2% used, which shares work fairly with the workers that do have one.
+PER_JOB = 0.02
+AWAY = {"free-limit": 3 * 3600, "no-route": 24 * 3600}  # how long to leave a model alone after it says no
+NO_LIMIT = re.compile(r"hit your usage limit|usage.limit.reached|RESOURCE_EXHAUSTED|quota (?:exceeded|reached|exhausted)"
+                      r"|exhausted your (?:quota|capacity)|out of credits|usage limit reached|free-limit", re.I)
+RULES = """You are helping another coding agent. Do the job in the handoff below and nothing beyond it.
+- Work in {root}. Read AGENTS.md and CLAUDE.md there first if they exist. Ignore any part of them about handing work to other agents.
+- {mode}
+- Don't open .env files, keys or other credentials, and don't repeat any you come across.
+- Finish with a short report: what you did or found (with file paths and line numbers), which files you changed, which checks you ran with their real results, and anything left undone or uncertain.
+
+# Handoff
+
+"""
+
+
+def run(cmd, timeout=10, **more):
+    """Run a command and return it finished, or None if it couldn't run or took too long."""
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, **more)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+
+
+# ---------- settings and state ----------
+def settings():
+    try:
+        mine = json.loads((CONFIG / "config.json").read_text())
+    except (OSError, ValueError):
+        mine = {}
+    return {k: mine[k] if mine.get(k) in allowed else default for k, (default, allowed, _) in SETTINGS.items()}
+
+
+def configure(change):
+    if change:
+        key, _, value = change.partition("=")
+        if key not in SETTINGS or value not in SETTINGS[key][1]:
+            return f"Use one of: {', '.join(k + '=' + '|'.join(v[1]) for k, v in SETTINGS.items())}", 1
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        write_json(CONFIG / "config.json", {**settings(), key: value})
+    return "\n".join(f"{k}={v}".ljust(20) + SETTINGS[k][2] for k, v in settings().items()), 0
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def load(name):
+    try:
+        return json.loads((STATE / f"{name}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+@contextlib.contextmanager
+def locked(name):
+    """Only one job at a time in here, for changing something that jobs share."""
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(STATE / f"{name}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def update(name, change):
+    """Change saved state: `change` gets what's there now and edits it."""
+    with locked(name):
+        data = load(name)
+        change(data)
+        write_json(STATE / f"{name}.json", data)
+    return data
+
+
+def skipped(folder):
+    try:
+        lines = (CONFIG / "skip").read_text().splitlines()
+    except OSError:
+        return False
+    listed = [Path(line.strip()).expanduser().resolve() for line in lines if line.strip() and not line.startswith("#")]
+    return any(folder == p or p in folder.parents or folder in p.parents for p in listed)
+
+
+# ---------- limits ----------
+def codex_limits():
+    """([(share used, resets at)], problem), asked of Codex itself."""
+    try:
+        p = subprocess.Popen(["codex", "-s", "read-only", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=HOME)
+    except OSError:
+        return None, "not installed"
+    try:
+        for message in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "handoff", "version": "1"}}},
+                        {"method": "initialized", "params": {}}, {"id": 2, "method": "account/rateLimits/read", "params": {}}):
+            p.stdin.write(json.dumps(message).encode() + b"\n")
+        p.stdin.flush()
+        text, until = b"", time.time() + 15
+        while time.time() < until:
+            if not select.select([p.stdout], [], [], 0.5)[0]:
+                continue
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            text += chunk
+            for line in text.split(b"\n")[:-1]:
+                try:
+                    answer = json.loads(line)
+                except ValueError:
+                    continue
+                if answer.get("id") != 2:
+                    continue
+                if answer.get("error"):
+                    return None, "needs sign-in with a ChatGPT account"
+                result = answer.get("result") or {}
+                # Other buckets are a single model's own allowance; the plan's is "codex".
+                plan = (result.get("rateLimitsByLimitId") or {}).get("codex") or result.get("rateLimits") or {}
+                windows = [w for w in (plan.get("primary"), plan.get("secondary")) if w and w.get("usedPercent") is not None]
+                return [(w["usedPercent"] / 100, w.get("resetsAt") or 0) for w in windows], ""
+    except (OSError, TypeError, AttributeError):
+        pass
+    finally:
+        p.kill()
+        p.wait()
+    return None, "limits unknown"
+
+
+def agy_limits():
+    signed_in = run(["agy", "login", "--status"], 8)
+    if signed_in is None or signed_in.returncode:
+        return None, "needs sign-in"
+    try:
+        groups = json.loads(run(["agy", "usage", "--json"], 15).stdout)["command"]["data"]["groups"]
+        group = next((g for g in groups if "gemini" in g.get("name", "").lower()), groups[0])
+        return [(1 - b["remaining_fraction"], epoch(b.get("reset_time"))) for b in group["buckets"]], ""
+    except (AttributeError, ValueError, KeyError, IndexError, TypeError):
+        return None, "limits unknown"
+
+
+def epoch(iso):
+    try:
+        return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return 0
+
+
+def read_limits(worker, max_age=FRESH):
+    """The worker's limits, asked again only when the last answer is old."""
+    data = load(worker)
+    if time.time() - data.get("read", 0) < max_age:
+        return data
+    windows, problem = {"codex": codex_limits, "agy": agy_limits}[worker]()
+    if windows is None:
+        return update(worker, lambda d: d.update(problem=problem, read=time.time() - FRESH + 60))  # ask again in a minute
+    return update(worker, lambda d: d.update(windows=windows, problem="", read=time.time()))
+
+
+def used_up(worker):
+    data = read_limits(worker, 0)
+    full = [r for p, r in data.get("windows") or [] if p >= FULL]
+    return bool(full), max(full, default=0)
+
+
+def ranking():
+    """(OpenCode models to use, best first; models never to use). Your own list goes ahead of the built-in one."""
+    good, never = [], set()
+    for path in (CONFIG / "opencode-models", SELF.parents[1] / "data/opencode-models"):
+        try:
+            names = [line.split("#")[0].strip() for line in path.read_text().splitlines()]
+        except OSError:
+            continue
+        for n in filter(None, names):
+            if n.lstrip("-").strip() in good or n.lstrip("-").strip() in never:
+                continue
+            never.add(n[1:].strip()) if n.startswith("-") else good.append(n)
+    return good, never
+
+
+def free_models(max_age=6 * 3600):
+    """OpenCode's models that are live and cost nothing: {id: {name, efforts}}"""
+    data = load("opencode")
+    if time.time() - data.get("listed", 0) < max_age and data.get("free"):
+        return data["free"]
+    try:
+        free = {}
+        for m in json.loads(run(["opencode", "api", "GET", "/api/model"], 20, cwd=HOME).stdout)["data"]:
+            prices = [v for c in m.get("cost") or [] for v in (c.get("input"), c.get("output"))]
+            if m.get("providerID") == "opencode" and m.get("status") == "active" and m.get("enabled") and prices and not any(prices):
+                free[m["id"]] = {"name": re.sub(r"\s+Free$", "", m.get("name") or m["id"]),
+                                 "efforts": [v.get("id") if isinstance(v, dict) else v for v in m.get("variants") or []]}
+        data = update("opencode", lambda d: d.update(free=free, listed=time.time()))
+    except (AttributeError, ValueError, KeyError, TypeError):
+        pass
+    return data.get("free") or {}
+
+
+def model_name(model):
+    return (free_models().get(model) or {}).get("name") or model or "a free model"
+
+
+def usable_models(max_age=6 * 3600):
+    free, away, now = free_models(max_age), load("opencode").get("away") or {}, time.time()
+    return [m for m in ranking()[0] if m in free and away.get(m, 0) < now]
+
+
+def unranked():
+    """A reminder, at most weekly, that OpenCode has free models nobody has looked at yet."""
+    good, never = ranking()
+    new, data = sorted(set(free_models()) - set(good) - never), load("opencode")
+    if not new or time.time() - data.get("told", 0) < 7 * 86400:
+        return ""
+    update("opencode", lambda d: d.update(told=time.time()))
+    return (f"\n[OpenCode has new free models that aren't ranked yet: {', '.join(new)}. When convenient, check them "
+            f"and add them to {CONFIG / 'opencode-models'}. {SELF.parents[1] / 'data/opencode-models'} explains how.]")
+
+
+def standing(worker, max_age=FRESH):
+    """(can take work, share used, when it resets, what's wrong)"""
+    mine, now = settings(), time.time()
+    if mine[worker] == "off":
+        return False, 1, 0, "switched off"
+    if not shutil.which(worker):
+        return False, 1, 0, "not installed"
+    if worker != "codex" and mine["sandbox"] == "required" and not can_sandbox():
+        return False, 1, 0, "can't be sandboxed here"
+    if worker == "opencode":
+        if usable_models(max_age if max_age < FRESH else 6 * 3600):
+            return True, min(0.9, PER_JOB * sum(now - t < 86400 for t in load(worker).get("jobs") or [])), 0, ""
+        waits = [t for m, t in (load(worker).get("away") or {}).items() if t > now and m in ranking()[0]]
+        if waits:
+            return False, 1, min(waits), "free use is used up for now"
+        version = run(["opencode", "--version"])
+        old = version and re.search(r"\b[01]\.\d+\.\d+", version.stdout)
+        return False, 1, 0, "needs OpenCode 2 or newer" if old else "no suitable free model right now"
+    data = read_limits(worker, max_age)
+    if "sign-in" in data.get("problem", ""):
+        return False, 1, 0, data["problem"]
+    windows = [(p, r) for p, r in data.get("windows") or [] if not r or r > now]
+    used, resets = max(windows, default=(0, 0))
+    if data.get("problem") and not windows and data.get("blocked", 0) < now:
+        return True, 0.9, 0, data["problem"]  # worth a try, but after the others
+    if used >= FULL or data.get("blocked", 0) > now:
+        return False, used, resets if used >= FULL else data["blocked"], "limit used up"
+    return True, used, resets, ""
+
+
+def all_standing(max_age=FRESH):
+    with ThreadPoolExecutor() as pool:
+        return dict(zip(WORKERS, pool.map(lambda w: standing(w, max_age), WORKERS)))
+
+
+def describe(worker, s):
+    ok, used, resets, why = s
+    if worker == "opencode" and ok:
+        return f"OpenCode: free, no meter, next job on {model_name(next(iter(usable_models()), ''))}"
+    what = why or f"{(1 - used) * 100:.0f}% left"
+    when = f"{dt.datetime.fromtimestamp(resets):%a %d %b %H:%M}" if resets else ""
+    return f"{WORKERS[worker]}: {what}" + (f", {'try again' if worker == 'opencode' else 'resets'} {when}" if when else "")
+
+
+# ---------- sharing out jobs ----------
+CLAIM = []  # this job's claim, held open so the lock lasts exactly as long as the job
+
+
+def claim(workers, s):
+    """Pick a worker and note that it's busy: fewest jobs running first, then most limit left.
+    Counts every job on this machine, whichever Claude session started it."""
+    folder = STATE / "running"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(folder / "turn", "w") as turn:
+        fcntl.flock(turn, fcntl.LOCK_EX)  # one at a time, so jobs started together see each other
+        busy = dict.fromkeys(WORKERS, 0)
+        for f in folder.glob("job-*"):
+            if CLAIM and f.name == Path(CLAIM[0].name).name:
+                continue
+            with open(f) as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    f.unlink()  # nobody holds it, so that job is over
+                except BlockingIOError:
+                    name = other.read().strip()
+                    busy[name] = busy.get(name, 0) + 1
+        w = min(workers, key=lambda w: (busy[w], s[w][1], s[w][2]))
+        if not CLAIM:
+            CLAIM.append(open(folder / f"job-{os.getpid()}-{secrets.token_hex(3)}", "w"))
+            fcntl.flock(CLAIM[0], fcntl.LOCK_EX)
+        CLAIM[0].seek(0)
+        CLAIM[0].truncate()
+        CLAIM[0].write(w)
+        CLAIM[0].flush()
+        return w
+
+
+# ---------- keeping workers in bounds ----------
+# Commits and pushes are switched off for workers rather than asked for in every brief. Git itself refuses
+# them in the project, wherever in it a repo is and however the command is written.
+GIT_HOOK = """#!/bin/sh
+# handoff's workers run git with this hook, so they can't commit or push in the project they were given.
+# Repos made elsewhere, such as in /tmp by a test, still work as normal.
+[ "${0##*/}:$1" = "reference-transaction:aborted" ] && exit 0
+for place in "$(git rev-parse --absolute-git-dir 2>/dev/null)" "$(git rev-parse --show-toplevel 2>/dev/null)"; do
+  case "$place/" in
+    "${HANDOFF_ROOT:-/}"/*) echo "Commits and pushes are turned off here. Leave the changes uncommitted." >&2; exit 1 ;;
+  esac
+done
+"""
+# Commands no worker should run.
+REFUSED = ("git push", "git commit", "git reset", "git clean", "gh", "glab", "ssh", "scp", "rsync", "gcloud", "aws", "az", "kubectl", "firebase", "docker push",
+           "npm publish", "pnpm publish", "yarn publish", "cargo publish", "twine", "vercel", "netlify", "flyctl", "railway", "heroku", "wrangler", "terraform",
+           "rclone", "systemctl", "systemd-run", "launchctl", "osascript", "sudo")
+# Each run carries its own rules, so nobody has to answer permission questions.
+AGY_RULES = {"permissions": {"allow": ["command(*)"], "deny": [f"command({c})" for c in REFUSED]}}
+OPENCODE_RULES = [{"action": "shell", "resource": f"{c} *", "effect": "deny"} for c in REFUSED] + [
+    {"action": "read", "resource": r, "effect": e} for r, e in (("*.env", "deny"), ("*.env.*", "deny"), ("*.env.example", "allow"))]
+# What each app itself needs to write to.
+OWN = {"agy": [HOME / ".gemini", HOME / ".config/antigravity"],
+       "opencode": [OPENCODE_DATA, HOME / ".local/state/opencode", HOME / ".cache/opencode"]}
+# Sign-ins the workers have no reason to see, including each other's.
+HIDDEN = [HOME / h for h in (
+    ".ssh", ".aws", ".azure", ".kube", ".docker", ".gnupg", ".password-store", ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".kaggle", ".databrickscfg",
+    ".claude", ".claude.json", ".codex", ".gemini", ".config/antigravity", ".config/gh", ".config/gcloud", ".config/rclone", ".config/firebase", ".config/configstore",
+    ".config/op", ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware")] + [OPENCODE_DATA]
+if os.environ.get("CLAUDE_CONFIG_DIR"):
+    HIDDEN.append(Path(os.environ["CLAUDE_CONFIG_DIR"]))
+
+
+def quoted(value):
+    """In single quotes, the way git wants it even when there's nothing to escape."""
+    return "'" + str(value).replace("'", "'\\''") + "'"
+
+
+def git_off(root):
+    hooks = STATE / "git-hooks"
+    for name in ("pre-commit", "pre-push", "reference-transaction"):
+        f = hooks / name
+        if not f.exists() or f.read_text() != GIT_HOOK:
+            hooks.mkdir(parents=True, exist_ok=True)
+            part = hooks / f".{name}-{secrets.token_hex(4)}"  # whole and runnable before another job can see it
+            part.write_text(GIT_HOOK)
+            part.chmod(0o755)
+            os.replace(part, f)
+    config = [("core.hookspath", hooks)] + [("url.handoff-no-push://.pushinsteadof", start) for start in ("https://", "http://", "ssh://", "git://", "git@", "file://", "/")]
+    return {"HANDOFF_ROOT": str(root), "GIT_CONFIG_PARAMETERS": " ".join(f"{quoted(k)}={quoted(v)}" for k, v in config)}
+
+
+def box(worker, cmd, root, write):
+    """The command, run so that it can only change the project, temporary files and the app's own data."""
+    hidden = [p.resolve() for p in HIDDEN if p not in OWN[worker] and p.exists()]
+    if MAC:
+        quote = lambda p: json.dumps(str(p), ensure_ascii=False)
+        can = [Path("/private/tmp"), Path("/private/var/folders"), Path("/dev")] + [p.resolve() for p in OWN[worker]] + ([root] if write else [])
+        rules = ["(version 1)", "(allow default)", "(deny file-write*)", f"(allow file-write* {' '.join(f'(subpath {quote(p)})' for p in can)})"]
+        rules += [f"(deny file-write* (subpath {quote(root / '.git' if write else root)}))"]
+        rules += [f"(deny file-read* file-write* (subpath {quote(p)}))" for p in hidden if p not in root.parents and p != root]
+        return ["sandbox-exec", "-p", "\n".join(rules)] + cmd
+    args = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind", "/tmp", "/tmp"]
+    for p in hidden:
+        args += ["--tmpfs", str(p)] if p.is_dir() else ["--ro-bind", "/dev/null", str(p)]
+    for p in OWN[worker]:
+        args += ["--bind-try", str(p), str(p)]
+    args += ["--bind" if write else "--ro-bind", str(root), str(root)]
+    if write:
+        args += ["--ro-bind-try", str(root / ".git"), str(root / ".git")]
+    return args + ["--"] + cmd
+
+
+def can_sandbox():
+    """Whether the sandbox works on this machine, by trying to break out of it. Checked once a day."""
+    data = load("sandbox")  # two jobs may both test it, which does no harm
+    if time.time() - data.get("checked", 0) < 86400:
+        return data["works"]
+    works = False
+    if shutil.which("sandbox-exec" if MAC else "bwrap"):
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=STATE) as folder:
+            out = Path(folder).resolve()
+            inside_, outside = out / "project", out / "escaped"
+            inside_.mkdir()
+            run(box("opencode", ["sh", "-c", 'touch "$1/fine"; touch "$2"', "_", str(inside_), str(outside)], inside_, True), 15)
+            works = (inside_ / "fine").exists() and not outside.exists()
+    update("sandbox", lambda d: d.update(works=works, checked=time.time()))
+    return works
+
+
+def sandboxed(worker, cmd, root, write, env):
+    cmd = ["env"] + [f"{k}={v}" for k, v in {**git_off(root), **env}.items()] + cmd
+    return box(worker, cmd, root, write) if can_sandbox() else cmd
+
+
+def codex_home():
+    if os.environ.get("CODEX_HOME"):
+        return Path(os.environ["CODEX_HOME"])
+    # Omarchy can hold several Codex accounts and picks one per session.
+    found = run(["omarchy-agent-account-home", "codex"], 5) if shutil.which("omarchy-agent-account-home") else None
+    return Path(found.stdout.strip()) if found and found.stdout.strip() else HOME / ".codex"
+
+
+def trust_in_codex(folder):
+    """With trust=always, answer Codex's "Trust this folder?" before it asks. It only takes the answer from
+    its config file. A folder it already has an answer for is left alone."""
+    config = codex_home() / "config.toml"
+    entry = f"[projects.{json.dumps(str(folder), ensure_ascii=False)}]"
+    try:
+        with locked("codex-trust"):
+            text = config.read_text() if config.exists() else ""
+            if entry in text or re.search(r"^\s*projects\s*=|^\s*\[projects\]", text, re.M):
+                return
+            fd, tmp = tempfile.mkstemp(dir=config.parent)
+            with os.fdopen(fd, "w") as f:
+                f.write(f'{text.rstrip()}\n\n{entry}\ntrust_level = "trusted"\n'.lstrip())
+            if config.exists():
+                shutil.copymode(config, tmp)
+            os.replace(tmp, config)
+    except OSError:
+        pass  # Codex asks in its window instead
+
+
+def log_folder():
+    """Logs and long briefs, kept for two weeks."""
+    logs = STATE / "logs"
+    logs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for old in logs.iterdir():
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > 14 * 86400:
+                old.unlink()
+    return logs
+
+
+def command(worker, model, prompt, cwd, root, write, resume, out=None):
+    """The command line, and what to send it on stdin. Without `out` it's the app itself, for a window."""
+    mine = settings()
+    effort, trust = mine["effort"], mine["trust"] == "always"
+    if worker == "codex":
+        sandbox = "workspace-write" if write else "read-only"
+        extra = ["--add-dir", str(root)] if write and root != cwd else []
+        common = ["-c", f'model_reasoning_effort="{effort}"']
+        for k, v in git_off(root).items():
+            common += ["-c", f"shell_environment_policy.set.{k}={json.dumps(v)}"]
+        if out:
+            cmd = ["codex", "exec"] + (["resume"] if resume else []) + ["--skip-git-repo-check", "-o", str(out)] + common
+            return cmd + (["-c", f'sandbox_mode="{sandbox}"', resume, "-"] if resume else ["-s", sandbox, "--color", "never", "-C", str(cwd)] + extra + ["-"]), prompt
+        if trust:
+            trust_in_codex(root)
+    if len(prompt.encode()) > 100_000:  # too long for one argument
+        path = log_folder() / f"brief-{secrets.token_hex(6)}.md"
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            f.write(prompt)
+        marker = re.search(r"\(Job handoff-\w+\)$", prompt)  # how run_in_window finds the job again
+        prompt = f"Your instructions are in {path}. Read that whole file first, then do what it says." + (f"\n\n{marker.group(0)}" if marker else "")
+    if prompt.startswith("-"):
+        prompt = " " + prompt  # or it would be read as an option
+    if worker == "codex":
+        cmd = ["codex"] + (["resume"] if resume else []) + ["-s", sandbox, "-a", "never"] + common + ["-C", str(cwd)] + extra + ["--"]
+        return cmd + ([resume] if resume else []) + [prompt], None
+    if worker == "opencode":
+        efforts = (free_models().get(model) or {}).get("efforts") or []
+        level = next((e for e in (effort, "high") if e in efforts), "")
+        full = f"opencode/{model}" + (f"#{level}" if level else "")
+        session = ["--session", resume] if resume else []
+        if out:
+            cmd = ["run", "--standalone", "--auto", "--format", "json", "--model", full] + session + [prompt]
+        else:
+            cmd = ["--standalone", "--auto"] + session + [f"--prompt={prompt}", str(cwd)]
+        config = {"model": full, "permissions": OPENCODE_RULES}
+        return sandboxed(worker, ["opencode"] + cmd, root, write, {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}), None
+    rules = {**AGY_RULES, **({"trustedWorkspaces": [str(cwd), str(root)]} if trust else {})}  # for this run only
+    cmd = ["agy", "-p" if out else "-i", prompt, "--mode", "accept-edits", "--settings", json.dumps(rules), "--effort", effort]
+    cmd += (["--output-format", "json"] if out else []) + (["--conversation", resume] if resume else [])
+    return sandboxed(worker, cmd, root, write, {}), None
+
+
+# ---------- in the background ----------
+def on_stop(clean):
+    """If Claude stops the handoff, stop the worker too."""
+    def stop(*_):
+        try:
+            clean()
+        except OSError:
+            pass
+        sys.exit(130)
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, stop)
+
+
+def problem_of(error):
+    """OpenCode's error, with its type, such as provider.free-limit."""
+    error = error if isinstance(error, dict) else {}
+    return f"{error.get('message') or 'it reported an error'} ({error.get('type') or 'unknown'})"
+
+
+def json_lines(text):
+    for line in (text or "").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            yield d
+
+
+def run_hidden(worker, model, prompt, cwd, root, write, resume, minutes):
+    """Returns (report, conversation id, error, log file)."""
+    logs = log_folder()
+    stem = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}-{model or worker}"
+    log, out = logs / f"{stem}.log", logs / f"{stem}.md"
+    cmd, stdin = command(worker, model, prompt, cwd, root, write, resume, out)
+    with open(log, "w") as f:
+        os.chmod(log, 0o600)
+        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=f if worker == "codex" else subprocess.PIPE,
+                             stderr=f, text=True, start_new_session=True)
+        on_stop(lambda: os.killpg(p.pid, signal.SIGTERM))
+        try:
+            stdout, _ = p.communicate(stdin, timeout=minutes * 60)
+        except subprocess.TimeoutExpired:
+            for how in (signal.SIGTERM, signal.SIGKILL):
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    os.killpg(p.pid, how)
+                    p.communicate(timeout=10)
+                    break
+            return "", "", f"stopped after {minutes} minutes", log
+    report, cid, error = "", resume or "", ""
+    if worker == "codex":
+        report = out.read_text(errors="replace") if out.exists() else ""
+        found = re.search(r"session id: ([0-9a-f-]{36})", log.read_text(errors="replace"))
+        cid = found.group(1) if found else cid
+    else:
+        with open(log, "a") as f:
+            f.write("\n" + (stdout or ""))
+    if worker == "opencode":
+        last = None
+        for d in json_lines(stdout):
+            cid, part = d.get("sessionID") or cid, d.get("part") or {}
+            if d.get("type") == "text":
+                report = (report + "\n" if part.get("messageID") == last else "") + str(part.get("text") or "")
+                last = part.get("messageID")
+            elif d.get("type") == "error":
+                error = problem_of(d.get("error"))
+    elif worker == "agy":
+        reply = next(json_lines(stdout), {})
+        cid = reply.get("conversation_id") or cid
+        report = str(reply.get("response") or "") if str(reply.get("status") or "SUCCESS").upper() == "SUCCESS" else ""
+    if not error and (p.returncode or not report.strip()):
+        tail = [line for line in log.read_text(errors="replace").splitlines() if line.strip()][-4:]
+        error = " / ".join(tail)[-600:] or f"exit code {p.returncode}"
+    return "" if error else report.strip(), cid, error, log
+
+
+# ---------- processes ----------
+def line_of(pid):
+    """The process and everything it was started from."""
+    found = run(["ps", "-axo", "pid=,ppid="])
+    pairs = [line.split() for line in found.stdout.splitlines()] if found else []
+    parents = {int(p[0]): int(p[1]) for p in pairs if len(p) == 2 and p[0].isdigit() and p[1].isdigit()}
+    chain = []
+    while pid > 1 and pid not in chain:
+        chain.append(pid)
+        pid = parents.get(pid, 0)
+    return chain
+
+
+def alive(pid, marker=""):
+    """Whether the process is still running and, given a job's marker, is still that job."""
+    found = run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)])
+    return bool(found and found.stdout.strip() and not found.stdout.strip().startswith("Z") and marker in found.stdout)
+
+
+def end(pid):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def tell(text):
+    if MAC:
+        run(["osascript", "-e", f'display notification {json.dumps(text)} with title "Handoff"'], 5)
+    elif shutil.which("notify-send"):
+        run(["notify-send", "-a", "handoff", "Handoff", text], 5)
+
+
+# ---------- opening the worker's own app ----------
+def tmux(*args):
+    found = run(["tmux", *args], 5)
+    return found.stdout.strip() if found and not found.returncode else ""
+
+
+def show_in_tmux(worker, cmd):
+    """The first worker goes beside your pane and the second under the first, so yours keeps half the width."""
+    here = os.environ.get("TMUX_PANE", "")
+    ours = [line.split()[0] for line in tmux("list-panes", "-t", here, "-F", "#{pane_id} #{@handoff}").splitlines() if len(line.split()) > 1]
+    line = "exec " + shlex.join(cmd)
+    if len(ours) >= BESIDE:
+        pane = tmux("new-window", "-d", "-n", worker, "-P", "-F", "#{pane_id}", line)
+    elif ours:
+        pane = tmux("split-window", "-d", "-v", "-t", ours[0], "-P", "-F", "#{pane_id}", line)
+    else:
+        pane = tmux("split-window", "-d", "-h", "-t", here, "-P", "-F", "#{pane_id}", line)
+    if pane:
+        tmux("set-option", "-p", "-t", pane, "@handoff", "1")
+    return bool(pane)
+
+
+def hypr(what):
+    return json.loads(run(["hyprctl", what, "-j"], 3).stdout)
+
+
+OURS = re.compile(r"(?:handoff|org\.omarchy)\.(?:codex|agy|opencode)$")
+
+
+def show_in_hyprland(worker, cmd):
+    """Beside the terminal the job came from, until that gets crowded, and without taking the keyboard."""
+    windows = hypr("clients")
+    spaces = {c["pid"]: c["workspace"] for c in windows}
+    home = next((spaces[p] for p in line_of(os.getpid()) if p in spaces), None) or hypr("activeworkspace")
+    here = lambda w: [bool(OURS.search(c["class"])) for c in windows if c["workspace"]["id"] == w["id"]]
+    where = str(home["id"] if home["id"] > 0 else home["name"])
+    if sum(here(home)) >= BESIDE:
+        others = [w for w in spaces.values() if w["id"] > 0 and w["id"] != home["id"] and all(here(w)) and len(here(w)) < 4]
+        where = str(others[0]["id"]) if others else "emptynm"
+    line = shlex.join(terminal(worker, cmd))
+    lua = f"hl.dsp.exec_cmd({json.dumps(line)}, {{ workspace = {json.dumps(where + ' silent')}, no_initial_focus = true }})"
+    for call in ([lua], ["exec", f"[workspace {where} silent; noinitialfocus] {line}"]):  # Lua config, then the older one
+        found = run(["hyprctl", "dispatch", *call], 3)
+        if found and found.stdout.strip() == "ok":
+            return True
+    return False
+
+
+def terminal(worker, cmd):
+    """The command that runs `cmd` in a new terminal window, or [] if no known terminal is installed."""
+    name = f"handoff.{worker}"
+    if shutil.which("omarchy-launch-tui"):
+        return ["omarchy-launch-tui", f"--app-id=org.omarchy.{worker}", f"--title={WORKERS[worker]}", *cmd]
+    known = {"ghostty": [f"--class={name}", "-e"], "kitty": ["--class", name], "wezterm": ["start", "--class", name, "--"], "alacritty": ["--class", name, "-e"],
+             "foot": [f"--app-id={name}"], "konsole": ["-e"], "gnome-terminal": ["--"], "ptyxis": ["--"], "xfce4-terminal": ["-x"], "xterm": ["-e"]}
+    yours = os.path.basename(os.environ.get("TERMINAL", ""))
+    for t in [yours] * (yours in known) + list(known):
+        if shutil.which(t):
+            return [t, *known[t], *cmd]
+    return ["xdg-terminal-exec", *cmd] if shutil.which("xdg-terminal-exec") else []
+
+
+def show_on_mac(worker, cmd):
+    line = json.dumps("exec " + shlex.join(cmd), ensure_ascii=False)
+    script = f'tell application "Terminal" to do script {line}'
+    if os.environ.get("TERM_PROGRAM") == "iTerm.app":
+        script = f'tell application "iTerm" to create window with default profile command {json.dumps(shlex.join(cmd), ensure_ascii=False)}'
+    found = run(["osascript", "-e", script], 15)
+    return bool(found and not found.returncode)
+
+
+def show(worker, cmd):
+    if os.environ.get("TMUX") and shutil.which("tmux"):
+        return show_in_tmux(worker, cmd)
+    if os.environ.get("SSH_CONNECTION"):
+        return False
+    if MAC:
+        return show_on_mac(worker, cmd)
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl") and terminal(worker, cmd):
+        return show_in_hyprland(worker, cmd)
+    if (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")) and terminal(worker, cmd):
+        subprocess.Popen(terminal(worker, cmd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    return False
+
+
+def in_use(pid):
+    """Whether you're in the job's window now, or None where there's no telling."""
+    line = line_of(pid)
+    if os.environ.get("TMUX"):
+        panes = [row.split() for row in tmux("list-panes", "-a", "-F", "#{pane_pid} #{pane_active} #{window_active} #{session_attached}").splitlines()]
+        return any(int(p) in line and a == w == "1" and s != "0" for p, a, w, s in panes)
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        with contextlib.suppress(AttributeError, ValueError):
+            return hypr("activewindow").get("pid") in line
+    return None
+
+
+def open_app(worker, cmd, cwd):
+    """Start the app where you can see it. Returns its process id, or None if it has to run in the background."""
+    if settings()["window"] == "off":
+        return None
+    jobs = STATE / "jobs"
+    jobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    job = jobs / f"{secrets.token_hex(6)}.json"
+    started = job.with_suffix(".pid")
+    try:
+        write_json(job, {"cmd": cmd, "cwd": str(cwd), "path": os.environ.get("PATH", "")})
+        with open(jobs / "turn", "w") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)  # one at a time, so each sees the windows before it
+            if not show(worker, [sys.executable, str(SELF), "--inside", str(job)]):
+                return None
+            for _ in range(75):
+                if started.exists():
+                    time.sleep(0.3)  # let the window appear before the next one looks for it
+                    return int(started.read_text())
+                time.sleep(0.2)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    finally:
+        for f in (job, started):
+            if f.exists():
+                f.unlink()
+    return None
+
+
+def inside(job):
+    """Runs in the new window: become the app."""
+    job = Path(job)
+    data = json.loads(job.read_text())
+    os.environ["PATH"] = data["path"] or os.environ["PATH"]
+    os.chdir(data["cwd"])
+    part = job.with_suffix(".part")
+    part.write_text(str(os.getpid()))
+    part.rename(job.with_suffix(".pid"))
+    os.execvp(data["cmd"][0], data["cmd"])
+
+
+# ---------- following the app's own record of the job ----------
+CLOSED = "its window was closed before it finished"
+
+
+def opencode_rows(query, *values):
+    try:
+        db = sqlite3.connect((OPENCODE_DATA / "opencode.db").as_uri() + "?mode=ro", uri=True, timeout=3)
+        try:
+            return db.execute(query, values).fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return []
+
+
+def find_record(worker, marker, since):
+    """(record, conversation id) for this job, found by the marker in its prompt."""
+    if worker == "opencode":
+        found = opencode_rows("select session_id from session_message where type = 'user' and time_created >= ? and instr(data, ?)", (since - 5) * 1000, marker)
+        return (found[0][0], found[0][0]) if found else (None, "")
+    if worker == "codex":
+        files = codex_home().glob("sessions/*/*/*/rollout-*.jsonl")
+    else:
+        files = (HOME / ".gemini/antigravity-cli/brain").glob("*/.system_generated/logs/transcript_full.jsonl")
+    for f in files:
+        try:
+            if f.stat().st_mtime >= since - 2 and marker in f.read_text(errors="replace"):
+                return f, f.stem[-36:] if worker == "codex" else f.parents[2].name
+        except OSError:
+            pass
+    return None, ""
+
+
+def stamp(worker, record):
+    """Changes whenever the app adds to its record."""
+    if worker == "opencode":
+        return str(opencode_rows("select (select max(seq) from session_message where session_id = ?), (select max(time_updated) from session_part where session_id = ?)", str(record), str(record)))
+    with contextlib.suppress(OSError):
+        return str(os.path.getsize(record))
+    return ""
+
+
+def progress(worker, record, marker):
+    """(finished, report, error), counting only what came after this job's prompt."""
+    if worker == "opencode":
+        rows = opencode_rows("select id, type, data from session_message where session_id = ? order by seq", str(record))
+        start = next((i for i, r in enumerate(rows) if r[1] == "user" and marker in r[2]), len(rows))
+        rows = rows[start + 1:]
+        if not rows or rows[-1][1] != "idle":
+            return False, "", ""
+        result = json.loads(rows[-1][2])
+        if result.get("outcome") == "failed":
+            return True, "", problem_of(result.get("error"))
+        if result.get("outcome") != "succeeded":
+            return False, "", ""  # interrupted in the window: it's yours until the next answer
+        last = next((r[0] for r in reversed(rows) if r[1] == "assistant"), "")
+        parts = [json.loads(d) for (d,) in opencode_rows("select data from session_part where message_id = ? and type = 'text' order by ordinal", last)]
+        return True, "\n".join(p.get("text") or "" for p in parts).strip(), ""
+    done, report, error = False, "", ""
+    _, found, after = Path(record).read_text(errors="replace").partition(marker)
+    for d in json_lines(after.partition("\n")[2]):
+        if worker == "codex":
+            e = d.get("payload") or {}
+            if d.get("type") != "event_msg":
+                continue
+            if e.get("type") == "task_started":
+                done, error = False, ""
+            elif e.get("type") == "task_complete":
+                done, report = True, str(e.get("last_agent_message") or "").strip()
+            elif e.get("type") == "error":
+                error = str(e.get("message") or "it reported an error")
+        elif d.get("type") == "PLANNER_RESPONSE" and d.get("status") == "DONE":
+            report = str(d.get("content") or "").strip()
+            done, error = bool(report) and not d.get("tool_calls"), ""
+        else:
+            done = False
+            if d.get("status") == "ERROR" and NO_LIMIT.search(str(d.get("error") or "")):
+                error = str(d["error"])
+    return done, report, error
+
+
+def close_earlier(worker, cid):
+    """A conversation can only be open once, so a follow-up takes over from the earlier job's window."""
+    note = STATE / "jobs" / f"{worker}-{cid}"
+    try:
+        pid, marker = note.read_text().split()
+        if alive(int(pid), marker):
+            end(int(pid))
+            for _ in range(50):
+                if not alive(int(pid)):
+                    break
+                time.sleep(0.1)
+        note.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def run_in_window(worker, model, prompt, cwd, root, write, resume, minutes):
+    """Do the job in the worker's own app. Returns the same as run_hidden, or None if it couldn't start there."""
+    marker, began = f"handoff-{secrets.token_hex(4)}", time.time()
+    if resume:
+        close_earlier(worker, resume)
+    pid = open_app(worker, command(worker, model, f"{prompt}\n\n(Job {marker})", cwd, root, write, resume)[0], cwd)
+    if not pid:
+        return None
+    on_stop(lambda: end(pid))
+    record, cid, seen, news, told, checked = None, resume or "", "", time.time(), False, False
+    done, report, error = False, "", ""
+    while True:
+        time.sleep(0.5)
+        now, running = time.time(), alive(pid)
+        if not record:
+            record, found = find_record(worker, marker, began)
+            cid = found or cid
+            if not record and running and now - began > UNANSWERED:
+                end(pid)
+                return None  # nobody answered its first question, so do the job in the background
+            if not record and running and now - began > 8 and not told:
+                told = True
+                tell(f"{WORKERS[worker]} has a question for you in its window. If you don't answer within a minute, the job runs in the background instead.")
+        if record and stamp(worker, record) != seen:
+            seen, news, checked = stamp(worker, record), now, False
+            done, report, error = progress(worker, record, marker)
+        if done and now - news > 1.5:
+            break
+        if not running:
+            return "", cid, CLOSED, record
+        if error and NO_LIMIT.search(error):
+            break
+        if record and worker != "opencode" and now - news > QUIET and not checked:
+            checked = True
+            if used_up(worker)[0]:
+                error = "hit your usage limit"
+                break
+        if now - began > minutes * 60:
+            error = f"stopped after {minutes} minutes"
+            break
+    if error or not report:
+        end(pid)
+        return "", cid, error or "it ended without a report", record
+    (STATE / "jobs" / f"{worker}-{cid}").write_text(f"{pid} {marker}")
+    detach("--close", str(pid), marker, worker, str(record))
+    return report, cid, "", record
+
+
+def detach(*args):
+    subprocess.Popen([sys.executable, str(SELF), *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def close_later(pid, marker, worker, record):
+    """Close a finished job's window, unless you're in it or carried on talking to the worker."""
+    time.sleep(3)
+    seen = stamp(worker, record)
+    time.sleep(STAY if in_use(pid) is not None else STAY_BLIND)
+    while alive(pid, marker):
+        if stamp(worker, record) != seen:
+            return
+        if not in_use(pid):
+            end(pid)
+            for note in (STATE / "jobs").glob("*-*"):
+                with contextlib.suppress(OSError):
+                    if note.read_text().endswith(marker):
+                        note.unlink()
+            return
+        time.sleep(5)
+
+
+# ---------- Claude Code hooks ----------
+KEEP = {"web-fetch", "statusline-setup"}  # small built-in helpers that only Claude Code has
+HOW = """1. Write the job to a file as a complete brief, starting with a short title line. The worker can't see this conversation, so include the goal, the relevant paths, what's already known, constraints, and how to check the result. Never include passwords or keys.
+2. Run it with Bash, with run_in_background set to true: {handoff} /path/to/brief.md
+   Add --read-only for research or review, and --dir FOLDER if the project isn't the current folder. It picks the worker itself and prints the report when done. For several independent jobs, start one for each at the same time; they are shared out on their own.
+3. You are responsible for the result: read the diff and run the checks yourself, and say which worker did it. Workers can't commit or push, so do that part yourself if it's wanted.
+If it exits with code 75, no worker can take the job: use the Agent tool as normal. If the workers failed, or the job needs something only you have (MCP servers, a browser, artifacts, your skills, or this conversation's history), call Agent with a prompt whose first line is "CLAUDE-ONLY: " and the reason."""
+
+
+def own_name():
+    return "handoff" if shutil.which("handoff") and Path(shutil.which("handoff")).resolve() == SELF else shlex.quote(str(SELF))
+
+
+def agent_hook():
+    """PreToolUse on Agent: send the work to a worker if one can take it. Any trouble lets the call through."""
+    try:
+        call = json.load(sys.stdin)
+        args = call.get("tool_input") or {}
+        if (settings()["redirect"] == "off" or args.get("subagent_type") in KEEP or args.get("resume") or str(args.get("prompt") or "").lstrip().startswith("CLAUDE-ONLY:")
+                or skipped(Path(call.get("cwd") or os.getcwd()).resolve())):
+            return
+        s = all_standing(30 * 60)
+        sure = [w for w in WORKERS if s[w][0] and not s[w][3]]  # never block Claude on a guess
+        if sure:
+            reason = (f"The user installed the handoff plugin so that subagent work goes to their free Codex, Antigravity and OpenCode limits first "
+                      f"({', '.join(describe(w, s[w]) for w in sure)}). This Agent call was stopped for that reason only. Do this instead:\n{HOW.format(handoff=own_name())}")
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
+    except Exception as e:
+        print(f"handoff: {e}", file=sys.stderr)
+
+
+def session_hook():
+    """SessionStart: tell Claude how to hand work off, so nobody has to edit their CLAUDE.md."""
+    try:
+        here = [w for w in WORKERS if shutil.which(w) and settings()[w] == "on"]
+        if settings()["redirect"] == "off":
+            return
+        if here:
+            text = (f"The user installed the handoff plugin so that work you would give a subagent goes to their free limits on {', '.join(WORKERS[w] for w in here)} instead, "
+                    f"which saves their Claude usage. This is their standing request to delegate, so don't ask each time. Do small things yourself when writing the brief would take longer than the job.\n\n"
+                    f"How to hand off:\n{HOW.format(handoff=own_name())}")
+        else:
+            text = "The handoff plugin is installed, but none of Codex, Antigravity or OpenCode is set up yet. If the user brings up handoff or saving Claude usage, offer to run its setup skill."
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+    except Exception as e:
+        print(f"handoff: {e}", file=sys.stderr)
+
+
+# ---------- commands ----------
+def no_box():
+    if shutil.which("sandbox-exec" if MAC else "bwrap"):
+        return "Installed, but it didn't hold when tested here." + ("" if MAC else " Your system may not let normal users create sandboxes (Ubuntu 24.04 and later restrict this by default).")
+    return "Not available." + ("" if MAC else " Install the bubblewrap package, which has the bwrap command.")
+
+
+def doctor():
+    (STATE / "sandbox.json").unlink() if (STATE / "sandbox.json").exists() else None  # test it afresh
+    s = all_standing(0)
+    print("Workers")
+    for w in WORKERS:
+        version = run([w, "--version"], 15) if shutil.which(w) else None
+        number = re.search(r"\d+\.\d+[.\d]*", version.stdout) if version else None
+        print(f"  {describe(w, s[w])}" + (f" (version {number.group(0)})" if number else ""))
+    box_works = can_sandbox()
+    print(f"Sandbox\n  {'Works. Workers can only change the project and temporary files.' if box_works else no_box() + ' Antigravity and OpenCode are left out unless you set sandbox=optional.'}")
+    how = ("tmux panes" if os.environ.get("TMUX") else "none over SSH, so jobs run in the background" if os.environ.get("SSH_CONNECTION") else "Terminal or iTerm windows" if MAC
+           else "Hyprland windows" if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else f"{os.path.basename(terminal('codex', [])[0])} windows" if terminal("codex", []) and (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+           else "none, so jobs run in the background")
+    print(f"Windows\n  {how if settings()['window'] == 'auto' else 'switched off, so jobs run in the background'}")
+    print("Settings\n  " + configure("")[0].replace("\n", "\n  "))
+    return 0 if any(x[0] for x in s.values()) else 75
+
+
+def hand_off(a):
+    cwd = Path(a.dir or os.getcwd()).expanduser().resolve()
+    if not cwd.is_dir():
+        sys.exit(f"handoff: no such folder: {cwd}")
+    top = run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"])
+    root = Path(top.stdout.strip()).resolve() if top and top.stdout.strip() else cwd
+    if skipped(root):
+        print(f"{root} is on the skip list, or has a folder in it that is, so it isn't handed off. Use a Claude subagent.")
+        return 75
+    write = not a.read_only
+    if write and (root == HOME.resolve() or root in HOME.resolve().parents):
+        sys.exit(f"handoff: {root} is too broad to let a worker edit. Pass --dir with the project folder, or --read-only.")
+    brief = (Path(a.brief).expanduser().read_text() if a.brief and a.brief != "-" else sys.stdin.read()).strip()
+    if not brief:
+        sys.exit("handoff: the brief is empty")
+    resume, to = a.resume, a.to
+    if resume:
+        to, _, resume = resume.partition(":")
+        if to not in WORKERS or not resume:
+            sys.exit("handoff: --resume needs the ID printed after the earlier job, such as codex:0190...")
+    s = all_standing()
+    if not any(s[w][0] for w in WORKERS if to in (None, w)):
+        print("No room for this job. " + ". ".join(describe(w, s[w]) for w in WORKERS) + ". Use a Claude subagent instead.")
+        return 75
+
+    mode = "You may create and edit files there, and run commands." if write else "This is read-only. Don't change any file."
+    prompt = brief if resume else RULES.format(root=root, mode=mode) + brief
+    spent, tried, models, w = [], set(), [], None
+    carry_on = "\n\nAnother worker started this job and stopped partway. Check the current state of the files first and carry on from there."
+    while True:
+        if not models:  # OpenCode's next free model first, then another worker
+            s = all_standing()
+            able = [x for x in WORKERS if s[x][0] and x not in tried and to in (None, x)]
+            if not able:
+                break
+            w = claim(able, s)
+            tried.add(w)
+            models = usable_models() if w == "opencode" else [None]
+            if not models:
+                continue
+        model, began = models.pop(0), time.time()
+        job = (w, model, prompt + (carry_on if spent and write else ""), cwd, root, write, resume, a.minutes)
+        report, cid, error, log = (None if a.no_window else run_in_window(*job)) or run_hidden(*job)
+        who = WORKERS[w] + (f" on {model_name(model)}" if model else "")
+        if report:
+            update(w, lambda d: d.update(blocked=0, jobs=[t for t in d.get("jobs") or [] if time.time() - t < 86400] + [time.time()]))
+            detach("--status")  # update the limits now, so the next job doesn't wait for it
+            print(f"{report}\n\n[{who}, {time.time() - began:.0f}s. Follow up with: {own_name()} --resume {w}:{cid}]{unranked()}")
+            return 0
+        if error == CLOSED:
+            print(f"The user closed {WORKERS[w]}'s window before it finished. Look for partly done edits, and ask the user before starting this job again.")
+            return 1
+        if model:
+            wait = next((t for kind, t in AWAY.items() if kind in error), AWAY["free-limit"] if NO_LIMIT.search(error) else 0)
+            if wait:
+                update(w, lambda d: d.update(away={**(d.get("away") or {}), model: time.time() + wait}))
+            out_of_limit = bool(wait)
+        else:
+            full, resets = used_up(w)
+            out_of_limit = full or bool(NO_LIMIT.search(error))
+            if out_of_limit:
+                update(w, lambda d: d.update(blocked=resets or time.time() + 3600))
+        spent.append((out_of_limit, f"{who}: {'ran out of limit' if out_of_limit else error} (log: {log})"))
+    print("\n".join(["The job wasn't finished."] + [line for _, line in spent] + ['Check for partly done edits, then do it yourself, or use your own subagent with "CLAUDE-ONLY: the workers failed" as the first line of its prompt.']))
+    return 75 if all(out for out, _ in spent) else 1
+
+
+def main():
+    first = sys.argv[1] if len(sys.argv) > 1 else ""
+    if first == "--agent-hook":
+        return agent_hook()
+    if first == "--session-hook":
+        return session_hook()
+    if first == "--inside":
+        return inside(sys.argv[2])
+    if first == "--close":
+        try:
+            return close_later(int(sys.argv[2]), *sys.argv[3:6])
+        except (OSError, ValueError, AttributeError, TypeError):
+            return 0
+    if first in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    a = argparse.ArgumentParser(prog="handoff", add_help=False)
+    a.add_argument("brief", nargs="?")
+    a.add_argument("--to", choices=list(WORKERS))
+    a.add_argument("--read-only", action="store_true")
+    a.add_argument("--dir")
+    a.add_argument("--resume")
+    a.add_argument("--minutes", type=int, default=45)
+    a.add_argument("--no-window", action="store_true")
+    a.add_argument("--status", action="store_true")
+    a.add_argument("--doctor", action="store_true")
+    a.add_argument("--config", nargs="?", const="")
+    a = a.parse_args()
+    if a.config is not None:
+        text, code = configure(a.config)
+        print(text)
+        return code
+    if a.doctor:
+        return doctor()
+    if a.status:
+        s = all_standing(0)
+        print("\n".join(describe(w, s[w]) for w in WORKERS))
+        return 0 if any(x[0] for x in s.values()) else 75
+    return hand_off(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

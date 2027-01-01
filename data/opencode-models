@@ -1,0 +1,21 @@
+# OpenCode's free models, best for coding first. handoff uses the first one that is live and not out of
+# free use. They change every few weeks. Your own ~/.config/handoff/opencode-models goes ahead of this list.
+#
+# To rank a new one: look up independent coding scores (Terminal-Bench or FrontierCode, for example on
+# Artificial Analysis) and its data policy on https://opencode.ai/docs/zen . If the policy says it may
+# train on or keep improving from what you send, or isn't clear, put it under "Never used" with a minus.
+# Last checked: 1 January 2027
+
+muse-ember-1.1-free          # Terminal-Bench 4.1: 54%. Not used for training, kept 30 days
+deepseek-v4.1-flash-free     # Terminal-Bench 4.1: 32%. Not used for training, nothing kept
+hy4-flash-free               # Hy4.1 Flash, just behind DeepSeek in Tencent's own test. Nothing kept
+mimo-v2.6-flash-free         # No scores found. OpenCode's general rule applies: not used for training, nothing kept
+
+# Never used
+-crux-alpha-free             # May train on your data; "do not submit personal or confidential data"
+-big-pickle                  # May use your data to improve the model
+-iceman-free                 # Keeps your data to improve the model
+-tidepool-alpha-free         # Keeps your data to improve the model
+-flint-v1.1-free             # May use your data to improve the model
+-nemotron-3.5-super-vl-free  # Logged to improve NVIDIA's products; trial use only
+-nemotron-3.5-lightning-free # Logged to improve NVIDIA's products; trial use only

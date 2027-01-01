@@ -1,0 +1,33 @@
+---
+name: setup
+description: Set up, check or change the handoff plugin, which sends Claude's subagent work to the user's free Codex, Antigravity and OpenCode limits. Use when the user wants to set up handoff, sign in to a worker or stop using one, fix a worker that isn't being used, or change how handoff behaves.
+allowed-tools: Bash(handoff --doctor) Bash(handoff --status) Bash(handoff --config)
+---
+
+# Set up handoff
+
+Go through this with the user. Keep each step short, and skip what's already done.
+
+1. **Check what's there.** Run `handoff --doctor` and tell the user in plain words what works and what's missing.
+
+2. **Add workers.** One is enough, and more means more free usage. For any that are missing, ask which ones they want, then offer to run the official installer. Show the command first and wait for a yes. All three work on Linux and macOS.
+
+   | Worker | Install | Sign in |
+   |---|---|---|
+   | Codex (ChatGPT account) | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `codex login` |
+   | Antigravity (Google account) | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `agy login` |
+   | OpenCode 2 (free models) | `curl -fsSL https://opencode.ai/v2/install \| bash` | `opencode auth login opencode` |
+
+   The user signs in themselves, in their own browser. Ask them to type the command with a `!` in front, such as `! codex login`. Never ask for a password or key.
+
+3. **Sandbox.** If the check says it isn't available on Linux, offer to install the `bubblewrap` package with their package manager. If it can't work on their machine, explain the choice before changing anything: with `handoff --config sandbox=optional`, Antigravity and OpenCode run with only their own rules, and in testing those did not keep Antigravity inside the project folder. Codex has its own sandbox either way.
+
+4. **Folder trust.** Codex and Antigravity ask once per folder whether the user trusts it. Ask whether they'd rather answer each time (the default) or trust every folder: `handoff --config trust=always`. Trusting a folder lets settings inside it run code, so it's only right for people who open their own or known projects.
+
+5. **Where their code goes.** Tell them plainly: jobs send project files to OpenAI, Google or OpenCode's model hosts. On personal plans, ChatGPT may train on that unless they turn off "Improve the model for everyone" in ChatGPT's data controls, and Antigravity has its own telemetry setting. Work code may need an employer's permission. To keep a folder out, add its path to `~/.config/handoff/skip`, one per line.
+
+6. **Fewer permission prompts.** If they'd like Claude to start jobs without asking each time, offer to add `Bash(handoff *)` to `permissions.allow` in their user settings. Only do it if they agree.
+
+7. **Try it.** Run one small read-only job in the current project, such as describing one file, and show them the worker's window and the report.
+
+Other settings: `handoff --config` lists them all. To stop using one worker, set it to off, such as `handoff --config agy=off`. To switch the whole thing off for a while, use `handoff --config redirect=off`.

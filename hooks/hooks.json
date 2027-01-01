@@ -1,0 +1,25 @@
+{
+  "description": "Tells Claude how to hand work off, and redirects its own subagents while a worker has limit left",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/handoff\" --session-hook", "timeout": 10 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/handoff\" --agent-hook",
+            "timeout": 30,
+            "statusMessage": "Checking your free Codex, Antigravity and OpenCode limits"
+          }
+        ]
+      }
+    ]
+  }
+}
