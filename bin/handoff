@@ -961,14 +961,20 @@ def close_later(pid, marker, worker, record):
 # ---------- Claude Code hooks ----------
 KEEP = {"web-fetch", "statusline-setup"}  # small built-in helpers that only Claude Code has
 HOW = """1. Write the job to a file as a complete brief, starting with a short title line. The worker can't see this conversation, so include the goal, the relevant paths, what's already known, constraints, and how to check the result. Never include passwords or keys.
-2. Run it with Bash, with run_in_background set to true: {handoff} /path/to/brief.md
+2. Run it with Bash, with run_in_background set to true: {handoff} /path/to/brief.md   (if that isn't found, use {path})
    Add --read-only for research or review, and --dir FOLDER if the project isn't the current folder. It picks the worker itself and prints the report when done. For several independent jobs, start one for each at the same time; they are shared out on their own.
 3. You are responsible for the result: read the diff and run the checks yourself, and say which worker did it. Workers can't commit or push, so do that part yourself if it's wanted.
 If it exits with code 75, no worker can take the job: use the Agent tool as normal. If the workers failed, or the job needs something only you have (MCP servers, a browser, artifacts, your skills, or this conversation's history), call Agent with a prompt whose first line is "CLAUDE-ONLY: " and the reason."""
 
 
 def own_name():
-    return "handoff" if shutil.which("handoff") and Path(shutil.which("handoff")).resolve() == SELF else shlex.quote(str(SELF))
+    """What to type to run this. Claude Code puts a plugin's bin folder on Claude's PATH, but not on a hook's."""
+    found = shutil.which("handoff")
+    try:
+        ours = Path(found).read_bytes()[:4000].count(b"Antigravity") if found else os.environ.get("CLAUDE_PLUGIN_ROOT")
+    except OSError:
+        ours = False
+    return "handoff" if ours else shlex.quote(str(SELF))
 
 
 def agent_hook():
@@ -983,7 +989,7 @@ def agent_hook():
         sure = [w for w in WORKERS if s[w][0] and not s[w][3]]  # never block Claude on a guess
         if sure:
             reason = (f"The user installed the handoff plugin so that subagent work goes to their free Codex, Antigravity and OpenCode limits first "
-                      f"({', '.join(describe(w, s[w]) for w in sure)}). This Agent call was stopped for that reason only. Do this instead:\n{HOW.format(handoff=own_name())}")
+                      f"({', '.join(describe(w, s[w]) for w in sure)}). This Agent call was stopped for that reason only. Do this instead:\n{HOW.format(handoff=own_name(), path=shlex.quote(str(SELF)))}")
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
     except Exception as e:
         print(f"handoff: {e}", file=sys.stderr)
@@ -998,7 +1004,7 @@ def session_hook():
         if here:
             text = (f"The user installed the handoff plugin so that work you would give a subagent goes to their free limits on {', '.join(WORKERS[w] for w in here)} instead, "
                     f"which saves their Claude usage. This is their standing request to delegate, so don't ask each time. Do small things yourself when writing the brief would take longer than the job.\n\n"
-                    f"How to hand off:\n{HOW.format(handoff=own_name())}")
+                    f"How to hand off:\n{HOW.format(handoff=own_name(), path=shlex.quote(str(SELF)))}")
         else:
             text = "The handoff plugin is installed, but none of Codex, Antigravity or OpenCode is set up yet. If the user brings up handoff or saving Claude usage, offer to run its setup skill."
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))

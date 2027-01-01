@@ -238,6 +238,14 @@ class Hooks(Case):
         self.assertEqual(answer["permissionDecision"], "deny")
         self.assertIn("run_in_background", answer["permissionDecisionReason"])
 
+    def test_names_the_command_the_permission_rule_matches(self):
+        self.env["CLAUDE_PLUGIN_ROOT"] = str(HANDOFF.parents[1])
+        self.assertIn(": handoff /path/to/brief.md", self.hook(prompt="look around")["permissionDecisionReason"])
+        other = self.home / "bin/handoff"  # some other program with the same name
+        other.write_text("#!/bin/sh\n")
+        other.chmod(0o755)
+        self.assertIn(f": {HANDOFF} /path/to/brief.md", self.hook(prompt="look around")["permissionDecisionReason"])
+
     def test_lets_these_through(self):
         self.assertIsNone(self.hook(prompt="CLAUDE-ONLY: needs a browser"))
         self.assertIsNone(self.hook(prompt="x", subagent_type="web-fetch"))
