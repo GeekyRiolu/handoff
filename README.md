@@ -9,34 +9,43 @@
 
 ## Install
 
-You need [Claude Code](https://code.claude.com), Python 3.9 or newer, and Linux or macOS (on Windows, use WSL). In a terminal:
+You need [Claude Code](https://code.claude.com), Python 3.9 or newer, and Linux or macOS (on Windows, use WSL).
+
+**1. Add the plugin.** In a terminal:
 
 ```
 claude plugin marketplace add GeekyRiolu/handoff
 claude plugin install handoff@handoff
 ```
 
-Then start Claude Code, or type `/reload-plugins` if it's already open, and run:
+**2. Start Claude Code.** It tells you which workers are missing and how to get them. **You need at least one.** They are separate apps, and Handoff doesn't install anything without asking you:
+
+| Worker | Install | Sign in |
+|---|---|---|
+| OpenCode | `curl -fsSL https://opencode.ai/v2/install \| bash` | Not needed for the free models |
+| Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `codex login`, with your ChatGPT account |
+| Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `agy login`, with your Google account |
+
+**3. Let Claude help.** Type this, and Claude installs the ones you want, helps you sign in, and runs a small test job:
 
 ```
 /handoff:setup
 ```
 
-Claude checks what you have, helps you install and sign in to the workers you want, and runs a small test job.
-
 **Or let Claude do all of it.** Paste this into Claude Code:
 
 > Install the handoff plugin for me: run `claude plugin marketplace add GeekyRiolu/handoff` and then `claude plugin install handoff@handoff`. Then tell me to run `/reload-plugins` followed by `/handoff:setup`.
 
-One worker is enough to start. These are the free plans it can use:
+**More than one Claude?** If you keep several Claude Code setups in separate folders, whatever they're called, install the plugin once in each. Use the command you start that one with, or name its folder:
 
-| Worker | Account | What's free |
-|---|---|---|
-| Codex | ChatGPT | A usage limit on the Free plan |
-| Antigravity | Google | A weekly limit on the $0 plan |
-| OpenCode | OpenCode | Free models with a daily limit. Which ones changes every few weeks |
+```
+CLAUDE_CONFIG_DIR=~/.claude-work claude plugin marketplace add GeekyRiolu/handoff
+CLAUDE_CONFIG_DIR=~/.claude-work claude plugin install handoff@handoff
+```
 
-Paid plans work too, and give you more room.
+Settings, limits and running jobs are shared between them, so you only set up the workers once.
+
+**What's free:** Codex has a usage limit on ChatGPT's Free plan, Antigravity has a weekly limit on its $0 plan, and OpenCode has free models with a daily limit, which change every few weeks. Paid plans work too, and give you more room.
 
 ## Use
 
@@ -65,7 +74,7 @@ Use your own accounts, one per service. OpenAI's terms, for example, don't allow
 
 ### What workers can and can't do
 
-- **They can read most of your computer,** not just the project. Antigravity and OpenCode can't see common places for sign-ins, such as SSH keys, cloud logins and browser profiles. Codex can, but its commands have no internet access.
+- **They can read most of your computer,** not just the project. Antigravity and OpenCode can't see common places for sign-ins, such as SSH keys, cloud logins, browser profiles and your Claude and Codex setups. Codex can, but its commands have no internet access.
 - **`.env` files in a project aren't locked away.** Workers are told not to open them, and only OpenCode is also blocked from it.
 - **They follow a project's own instructions** in `AGENTS.md` and `CLAUDE.md`, so don't use this on code from people you don't trust.
 - **Records stay on your computer.** Background jobs are logged in `~/.local/state/handoff/logs` for two weeks, and each app keeps its own history.

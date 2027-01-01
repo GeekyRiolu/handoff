@@ -8,17 +8,13 @@ allowed-tools: Bash(handoff --doctor) Bash(handoff --status) Bash(handoff --conf
 
 Go through this with the user. Keep each step short, and skip what's already done.
 
-1. **Check what's there.** Run `handoff --doctor` and tell the user in plain words what works and what's missing.
+1. **Check what's there.** Run `handoff --doctor` and tell the user in plain words what works and what's missing. It prints the official install and sign-in command for each worker that needs one.
 
-2. **Add workers.** One is enough, and more means more free usage. For any that are missing, ask which ones they want, then offer to run the official installer. Show the command first and wait for a yes. All three work on Linux and macOS.
+2. **Add workers.** One is enough, and more means more free usage. For any that are missing, ask which ones they want. OpenCode is the quickest, since its free models need no account. Then offer to run the installer from the check: show the command and wait for a yes.
 
-   | Worker | Install | Sign in |
-   |---|---|---|
-   | Codex (ChatGPT account) | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `codex login` |
-   | Antigravity (Google account) | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `agy login` |
-   | OpenCode 2 (free models) | `curl -fsSL https://opencode.ai/v2/install \| bash` | `opencode auth login opencode` |
+   The user signs in to Codex and Antigravity themselves, in their own browser. Ask them to type the command with a `!` in front, such as `! codex login`. Never ask for a password or key. If a newly installed command isn't found, they need to open a new terminal and start Claude Code again.
 
-   The user signs in themselves, in their own browser. Ask them to type the command with a `!` in front, such as `! codex login`. Never ask for a password or key.
+   Run `handoff --doctor` again afterwards to confirm. To stop being reminded about a worker they don't want, switch it off, such as `handoff --config agy=off`.
 
 3. **Sandbox.** If the check says it isn't available on Linux, offer to install the `bubblewrap` package with their package manager. If it can't work on their machine, explain the choice before changing anything: with `handoff --config sandbox=optional`, Antigravity and OpenCode run with only their own rules, and in testing those did not keep Antigravity inside the project folder. Codex has its own sandbox either way.
 
@@ -28,6 +24,8 @@ Go through this with the user. Keep each step short, and skip what's already don
 
 6. **Fewer permission prompts.** If they'd like Claude to start jobs without asking each time, offer to add `Bash(handoff *)` to `permissions.allow` in their user settings. Only do it if they agree.
 
-7. **Try it.** Run one small read-only job in the current project, such as describing one file, and show them the worker's window and the report.
+7. **Other Claude setups.** Ask whether they use more than one Claude Code setup, such as a second account with its own folder and command. Each needs the plugin installed once. Offer to do it, with the folder they name: `CLAUDE_CONFIG_DIR=FOLDER claude plugin marketplace add GeekyRiolu/handoff`, then `CLAUDE_CONFIG_DIR=FOLDER claude plugin install handoff@handoff`. Everything else here is shared between them.
+
+8. **Try it.** Run one small read-only job in the current project, such as describing one file, and show them the worker's window and the report.
 
 Other settings: `handoff --config` lists them all. To stop using one worker, set it to off, such as `handoff --config agy=off`. To switch the whole thing off for a while, use `handoff --config redirect=off`.

@@ -19,7 +19,7 @@ def say(**data):
 
 
 if "--version" in args:
-    print(f"{me} 9.9.9")
+    print(f"{me} {mine.get('version', '9.9.9')}")
 elif me == "codex" and "app-server" in args:
     for row in sys.stdin:
         message = json.loads(row)
@@ -29,7 +29,8 @@ elif me == "codex" and "app-server" in args:
             say(id=2, error={"message": "authentication required"})
         elif message.get("id") == 2:
             say(id=2, result={"rateLimits": {"primary": {"usedPercent": mine.get("used", 0) * 100, "resetsAt": time.time() + 9999}}})
-elif me == "agy" and args[:1] == ["login"]:
+elif args[:1] == ["login"]:
+    print("Logged in using an API key" if mine.get("api_key") else "Logged in using ChatGPT")
     sys.exit(1 if mine.get("signed_out") else 0)
 elif me == "agy" and args[:1] == ["usage"]:
     bucket = {"remaining_fraction": 1 - mine.get("used", 0), "reset_time": "2099-01-01T00:00:00Z"}

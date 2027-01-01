@@ -55,6 +55,11 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "handoff"
 STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "handoff"
 OPENCODE_DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "opencode"
 WORKERS = {"codex": "Codex", "agy": "Antigravity", "opencode": "OpenCode"}
+# The official installers, the same on Linux and macOS, and how to sign in. OpenCode's free models need no account.
+INSTALL = {"codex": "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+           "agy": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+           "opencode": "curl -fsSL https://opencode.ai/v2/install | bash"}
+SIGN_IN = {"codex": ("codex login", "your ChatGPT account"), "agy": ("agy login", "your Google account")}
 SETTINGS = {
     "window": ("auto", ("auto", "off"), "open each job in a window or tmux pane, or work in the background"),
     "trust": ("ask", ("ask", "always"), "let Codex and Antigravity ask before working in a new folder, or trust every folder"),
@@ -309,6 +314,8 @@ def standing(worker, max_age=FRESH):
         return False, 1, 0, "needs OpenCode 2 or newer" if old else "no suitable free model right now"
     data = read_limits(worker, max_age)
     if "sign-in" in data.get("problem", ""):
+        if load("ready").get(worker):
+            update("ready", lambda d: d.pop(worker, None))  # so the next session says how to sign in again
         return False, 1, 0, data["problem"]
     windows = [(p, r) for p, r in data.get("windows") or [] if not r or r > now]
     used, resets = max(windows, default=(0, 0))
@@ -331,6 +338,34 @@ def describe(worker, s):
     what = why or f"{(1 - used) * 100:.0f}% left"
     when = f"{dt.datetime.fromtimestamp(resets):%a %d %b %H:%M}" if resets else ""
     return f"{WORKERS[worker]}: {what}" + (f", {'try again' if worker == 'opencode' else 'resets'} {when}" if when else "")
+
+
+# ---------- what still needs setting up ----------
+def to_do(worker):
+    """What the user has to do before this worker can be used, or "" if it's ready."""
+    if not shutil.which(worker):
+        then = f", then sign in with {SIGN_IN[worker][1]}: {SIGN_IN[worker][0]}" if worker in SIGN_IN else " (no account needed)"
+        return f"not installed. Install it: {INSTALL[worker]}{then}"
+    if load("ready").get(worker):
+        return ""  # it was fine before; if it's signed out later, the limit check notices
+    if worker == "opencode":
+        version = run(["opencode", "--version"], 8)
+        if version and re.search(r"\b[01]\.\d+\.\d+", version.stdout):
+            return f"too old, it needs version 2. Update it: {INSTALL[worker]}"
+    else:
+        status = run(["codex", "login", "status"] if worker == "codex" else ["agy", "login", "--status"], 8)
+        if status is None or status.returncode:
+            return f"installed, but not signed in. Sign in with {SIGN_IN[worker][1]}: {SIGN_IN[worker][0]}"
+        if worker == "codex" and "api key" in (status.stdout + status.stderr).lower():
+            return f"signed in with an API key, which costs money. Sign in with {SIGN_IN[worker][1]} instead: {SIGN_IN[worker][0]}"
+    update("ready", lambda d: d.update({worker: True}))
+    return ""
+
+
+def all_to_do():
+    wanted = [w for w in WORKERS if settings()[w] == "on"]
+    with ThreadPoolExecutor() as pool:
+        return dict(zip(wanted, pool.map(to_do, wanted)))
 
 
 # ---------- sharing out jobs ----------
@@ -395,8 +430,19 @@ HIDDEN = [HOME / h for h in (
     ".ssh", ".aws", ".azure", ".kube", ".docker", ".gnupg", ".password-store", ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".kaggle", ".databrickscfg",
     ".claude", ".claude.json", ".codex", ".gemini", ".config/antigravity", ".config/gh", ".config/gcloud", ".config/rclone", ".config/firebase", ".config/configstore",
     ".config/op", ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware")] + [OPENCODE_DATA]
-if os.environ.get("CLAUDE_CONFIG_DIR"):
-    HIDDEN.append(Path(os.environ["CLAUDE_CONFIG_DIR"]))
+
+
+def hidden_from(worker):
+    """Places this worker can't see. People can have several Claude or Codex setups, in folders with any name,
+    so those are found by what's in them."""
+    found = HIDDEN + [Path(os.environ[k]) for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if os.environ.get(k)]
+    for place in (HOME, HOME / ".config"):
+        with contextlib.suppress(OSError):
+            for p in place.iterdir():
+                with contextlib.suppress(OSError):
+                    if p.name.startswith((".claude", ".codex")) or any((p / f).exists() for f in (".credentials.json", ".claude.json")) or ((p / "auth.json").exists() and (p / "sessions").exists()):
+                        found.append(p)
+    return {p.resolve() for p in found if p not in OWN[worker] and p.exists()}
 
 
 def quoted(value):
@@ -420,7 +466,7 @@ def git_off(root):
 
 def box(worker, cmd, root, write):
     """The command, run so that it can only change the project, temporary files and the app's own data."""
-    hidden = [p.resolve() for p in HIDDEN if p not in OWN[worker] and p.exists()]
+    hidden = sorted(hidden_from(worker))
     if MAC:
         quote = lambda p: json.dumps(str(p), ensure_ascii=False)
         can = [Path("/private/tmp"), Path("/private/var/folders"), Path("/dev")] + [p.resolve() for p in OWN[worker]] + ([root] if write else [])
@@ -998,16 +1044,26 @@ def agent_hook():
 def session_hook():
     """SessionStart: tell Claude how to hand work off, so nobody has to edit their CLAUDE.md."""
     try:
-        here = [w for w in WORKERS if shutil.which(w) and settings()[w] == "on"]
         if settings()["redirect"] == "off":
             return
+        todo = all_to_do()
+        here = [w for w in todo if not todo[w]]
+        missing = {w: todo[w] for w in sorted(todo, key=lambda w: w in SIGN_IN) if todo[w]}  # the one that needs no account first
+        answer = {}
+        # Claude Code doesn't let a plugin speak up while it's being installed, so this is the first chance. With
+        # nothing to work with, say so every time. Otherwise mention each missing worker once.
+        if missing and (not here or any(load("told").get(w) != what for w, what in missing.items())):
+            update("told", lambda d: d.update(missing))
+            start = "Handoff is ready, and can use more free limits if you set these up:" if here else "Handoff is installed, but it needs at least one of these to work with:"
+            answer["systemMessage"] = "\n".join([start] + [f"  {WORKERS[w]}: {what}" for w, what in missing.items()] + ["Type /handoff:setup and Claude will help you with all of it."])
         if here:
             text = (f"The user installed the handoff plugin so that work you would give a subagent goes to their free limits on {', '.join(WORKERS[w] for w in here)} instead, "
                     f"which saves their Claude usage. This is their standing request to delegate, so don't ask each time. Do small things yourself when writing the brief would take longer than the job.\n\n"
                     f"How to hand off:\n{HOW.format(handoff=own_name(), path=shlex.quote(str(SELF)))}")
         else:
-            text = "The handoff plugin is installed, but none of Codex, Antigravity or OpenCode is set up yet. If the user brings up handoff or saving Claude usage, offer to run its setup skill."
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+            text = ("The handoff plugin is installed, but none of its workers can be used yet, so use your own subagents as normal. The user has been shown this list. "
+                    "If they ask about it, or about saving Claude usage, offer the handoff:setup skill.\n" + "\n".join(f"{WORKERS[w]}: {what}" for w, what in missing.items()))
+        print(json.dumps({**answer, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
     except Exception as e:
         print(f"handoff: {e}", file=sys.stderr)
 
@@ -1022,8 +1078,12 @@ def no_box():
 def doctor():
     (STATE / "sandbox.json").unlink() if (STATE / "sandbox.json").exists() else None  # test it afresh
     s = all_standing(0)
+    todo = all_to_do()
     print("Workers")
     for w in WORKERS:
+        if todo.get(w):
+            print(f"  {WORKERS[w]}: {todo[w]}")
+            continue
         version = run([w, "--version"], 15) if shutil.which(w) else None
         number = re.search(r"\d+\.\d+[.\d]*", version.stdout) if version else None
         print(f"  {describe(w, s[w])}" + (f" (version {number.group(0)})" if number else ""))
@@ -1059,7 +1119,11 @@ def hand_off(a):
             sys.exit("handoff: --resume needs the ID printed after the earlier job, such as codex:0190...")
     s = all_standing()
     if not any(s[w][0] for w in WORKERS if to in (None, w)):
-        print("No room for this job. " + ". ".join(describe(w, s[w]) for w in WORKERS) + ". Use a Claude subagent instead.")
+        todo = {w: what for w, what in all_to_do().items() if what and to in (None, w)}
+        if todo and len(todo) == len([w for w in WORKERS if settings()[w] == "on" and to in (None, w)]):
+            print("\n".join(["No worker is set up for this job. Tell the user, and use a Claude subagent for now:"] + [f"  {WORKERS[w]}: {what}" for w, what in todo.items()]))
+        else:
+            print("No room for this job. " + ". ".join(describe(w, s[w]) for w in WORKERS) + ". Use a Claude subagent instead.")
         return 75
 
     mode = "You may create and edit files there, and run commands." if write else "This is read-only. Don't change any file."

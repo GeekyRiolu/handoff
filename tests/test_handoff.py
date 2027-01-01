@@ -213,6 +213,18 @@ class Limits(Case):
                     self.assertEqual(len(log.splitlines()), 1)
                 (self.project / "temp-repo-works").unlink()
 
+    def test_hides_every_claude_and_codex_login(self):
+        if "Works." not in self.handoff("--doctor")[1]:
+            self.skipTest("no sandbox on this machine")
+        logins = [".claude/.credentials.json", ".claude-3/.credentials.json", "my office ai/.credentials.json", ".config/other/.claude.json", ".codex/auth.json", ".codex-work/auth.json"]
+        for login in logins:
+            (self.home / login).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / login).write_text("secret")
+        (self.home / "ordinary").write_text("fine")
+        self.workers(agy={"runs": f"cd '{self.home}'; cat {' '.join(repr(x) for x in logins)} ordinary > project/seen 2>/dev/null"})
+        self.assertEqual(self.handoff("--to", "agy", "--no-window")[0], 0)
+        self.assertEqual((self.project / "seen").read_text(), "fine")
+
     def test_read_only(self):
         if "Works." not in self.handoff("--doctor")[1]:
             self.skipTest("no sandbox on this machine")
@@ -267,6 +279,61 @@ class Hooks(Case):
         code, out = self.handoff("--agent-hook", brief="not json")
         self.assertEqual(code, 0)
         self.assertNotIn("deny", out)
+
+    def first_words(self):
+        """What the user sees when they open Claude."""
+        code, out = self.handoff("--session-hook", brief="{}")
+        self.assertEqual(code, 0, out)
+        return json.loads(out).get("systemMessage", "")
+
+    def only(self, *names):
+        """A computer with just these workers installed."""
+        for name in set(NAMES.values()) - set(names):
+            (self.home / "bin" / name).unlink()
+        tools = self.home / "tools"
+        tools.mkdir()
+        for tool in ("git", "sh", "env", "ps", "bwrap", "sandbox-exec", "touch", "python3"):
+            if shutil.which(tool):
+                (tools / tool).symlink_to(shutil.which(tool))
+        self.env["PATH"] = f"{self.home / 'bin'}:{tools}"
+
+    def test_says_what_to_install_when_there_is_nothing(self):
+        self.only()
+        for _ in range(2):  # every time, since it can't do anything yet
+            said = self.first_words()
+            self.assertIn("needs at least one of these", said)
+            self.assertIn("Codex: not installed. Install it: curl -fsSL https://chatgpt.com/codex/install.sh | sh, then sign in with your ChatGPT account: codex login", said)
+            self.assertIn("OpenCode: not installed. Install it: curl -fsSL https://opencode.ai/v2/install | bash (no account needed)", said)
+            self.assertIn("/handoff:setup", said)
+        code, out = self.handoff("--no-window")
+        self.assertEqual(code, 75)
+        self.assertIn("No worker is set up", out)
+        self.assertIsNone(self.hook(prompt="look around"))
+
+    def test_says_how_to_sign_in_once(self):
+        self.only("codex", "opencode")
+        self.workers(codex={"signed_out": True})
+        said = self.first_words()
+        self.assertIn("Handoff is ready", said)
+        self.assertIn("Codex: installed, but not signed in. Sign in with your ChatGPT account: codex login", said)
+        self.assertIn("Antigravity: not installed", said)
+        self.assertNotIn("OpenCode:", said)
+        self.assertEqual(self.first_words(), "")
+        self.workers()
+        self.assertEqual(self.first_words(), "")
+        self.assertNotIn("sign", self.handoff("--doctor")[1].split("Sandbox")[0].split("Antigravity")[0])
+
+    def test_warns_about_a_paid_key_and_an_old_version(self):
+        self.workers(codex={"api_key": True}, opencode={"version": "1.18.2"})
+        said = self.first_words()
+        self.assertIn("API key, which costs money", said)
+        self.assertIn("needs version 2", said)
+
+    def test_says_nothing_when_all_is_set_up_or_switched_off(self):
+        self.assertEqual(self.first_words(), "")
+        (self.home / "bin/agy").unlink()
+        self.handoff("--config", "agy=off")
+        self.assertEqual(self.first_words(), "")
 
     def test_session_start(self):
         self.assertIn("How to hand off", self.hook("--session-hook")["additionalContext"])
