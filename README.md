@@ -1,4 +1,4 @@
-<h1 align="center"><img src="assets/banner.svg" alt="Handoff. Save your Claude usage." width="100%"></h1>
+<h1 align="center"><img src="assets/banner.svg" alt="Handoff. Save your Claude usage. Claude Code passes three jobs on: a review to Codex, a fix to OpenCode, and tests to Antigravity." width="100%"></h1>
 
 <p align="center">
   <a href="https://github.com/GeekyRiolu/handoff/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeekyRiolu/handoff/test.yml?branch=main&style=flat-square&label=tests&labelColor=1F1A1C" alt="Tests"></a>
@@ -169,5 +169,5 @@ The tests use stand-ins for the three workers, so they need no accounts and use 
 
 <p align="center">
   <img src="assets/logo.svg" alt="" width="56"><br>
-  <sub><a href="LICENSE">MIT licensed</a>. Not affiliated with Anthropic, OpenAI, Google or OpenCode.</sub>
+  <sub><a href="LICENSE">MIT licensed</a>. Not affiliated with Anthropic, OpenAI, Google or OpenCode.<br>The Codex, Antigravity and OpenCode names and logos belong to their owners.</sub>
 </p>
