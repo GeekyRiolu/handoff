@@ -139,13 +139,7 @@ To use it from your own terminal too, clone this repo and run `bin/handoff --hel
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A["Claude wants<br>a subagent"] --> B{"Any free<br>limit left?"}
-    B -- yes --> C["Claude writes<br>a brief"] --> D["Least busy worker<br>does the job"] --> E["Claude checks<br>the result"]
-    D -- runs out --> B
-    B -- no --> F["Claude's own<br>subagent"]
-```
+<img src="assets/how-it-works.svg" alt="Claude wants a subagent. If there is free limit left, Claude writes a brief, a free worker does the job, and Claude checks the result. If that worker runs out, another one takes over. If nothing is left, Claude uses its own subagent." width="100%">
 
 - **A hook** stops Claude's own subagent calls while a worker has limit left, and tells Claude what to do instead. If anything goes wrong in the hook, the call goes through.
 - **`bin/handoff`** picks the worker, starts its app, follows the app's own session record, and prints the final report for Claude.
