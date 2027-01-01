@@ -1,12 +1,17 @@
-<h1 align="center"><img src="assets/banner.svg" alt="Handoff. Save your Claude usage. Claude Code passes three jobs on: a review to Codex, a fix to OpenCode, and tests to Antigravity." width="100%"></h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner-still.webp">
+    <img src="assets/banner.webp" alt="Handoff. Claude shares the work, so its own limit lasts. Four desk lamps in a dark office: Claude's lamp passes a sheet of work to Codex, OpenCode and Antigravity, and each one lights up as it arrives." width="100%">
+  </picture>
+</h1>
 
 <p align="center">
-  <a href="https://github.com/GeekyRiolu/handoff/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeekyRiolu/handoff/test.yml?branch=main&style=flat-square&label=tests&labelColor=1F1A1C" alt="Tests"></a>
-  <a href=".claude-plugin/plugin.json"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FGeekyRiolu%2Fhandoff%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&prefix=v&style=flat-square&label=version&color=CB4C31&labelColor=1F1A1C" alt="Version"></a>
-  <img src="https://img.shields.io/badge/Claude_Code-plugin-CB4C31?style=flat-square&labelColor=1F1A1C" alt="Claude Code plugin">
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-CB4C31?style=flat-square&labelColor=1F1A1C" alt="Runs on Linux, macOS and WSL">
-  <img src="https://img.shields.io/badge/python-3.9%2B-CB4C31?style=flat-square&labelColor=1F1A1C" alt="Python 3.9 or newer">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/GeekyRiolu/handoff?style=flat-square&color=CB4C31&labelColor=1F1A1C" alt="MIT license"></a>
+  <a href="https://github.com/GeekyRiolu/handoff/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeekyRiolu/handoff/test.yml?branch=main&style=flat-square&label=tests&labelColor=0B0D16" alt="Tests"></a>
+  <a href=".claude-plugin/plugin.json"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FGeekyRiolu%2Fhandoff%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&prefix=v&style=flat-square&label=version&color=2B3050&labelColor=0B0D16" alt="Version"></a>
+  <img src="https://img.shields.io/badge/Claude_Code-plugin-2B3050?style=flat-square&labelColor=0B0D16" alt="Claude Code plugin">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-2B3050?style=flat-square&labelColor=0B0D16" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/python-3.9%2B-2B3050?style=flat-square&labelColor=0B0D16" alt="Python 3.9 or newer">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/GeekyRiolu/handoff?style=flat-square&color=2B3050&labelColor=0B0D16" alt="MIT license"></a>
 </p>
 
 <p align="center">
@@ -23,7 +28,7 @@
   <a href="#if-something-isnt-right">Help</a>
 </p>
 
-<img src="assets/session.png" alt="A real session. Claude Code on the left was asked for two reviews. Codex reviewed cart.py and OpenCode reviewed prices.py, each in its own pane on the right. Claude then checked their findings and gave a short list." width="100%">
+<img src="assets/session.jpg" alt="A real session. Claude Code on the left was asked for two reviews. Codex reviewed cart.py and OpenCode reviewed prices.py, each in its own pane on the right. Claude then checked their findings and gave a short list." width="100%">
 
 <p align="center"><sub>A real session: two reviews, done by Codex and OpenCode. Claude checked them, and disagreed with one.</sub></p>
 
@@ -31,7 +36,7 @@
   <tr><td nowrap><b>You can watch</b></td><td>Each job opens in the worker's own app, in a window or tmux pane, and you can type to it.</td></tr>
   <tr><td nowrap><b>Jobs spread out</b></td><td>Three jobs at once become one Codex, one Antigravity and one OpenCode, not three of the same.</td></tr>
   <tr><td nowrap><b>It moves on</b></td><td>If a worker runs out partway, another one carries on. When all are out, Claude uses its own subagents as usual.</td></tr>
-  <tr><td nowrap><b>Workers stay in their lane</b></td><td>They can change the project and temporary files, but not the rest of your computer, and they can't commit or push in your project.</td></tr>
+  <tr><td nowrap><b>Workers stay at their desk</b></td><td>They can change the project and temporary files, but not the rest of your computer, and they can't commit or push in your project.</td></tr>
 </table>
 
 ## Install
@@ -139,7 +144,7 @@ To use it from your own terminal too, clone this repo and run `bin/handoff --hel
 
 ## How it works
 
-<img src="assets/how-it-works.svg" alt="Claude wants a subagent. If there is free limit left, Claude writes a brief, a free worker does the job, and Claude checks the result. If that worker runs out, another one takes over. If nothing is left, Claude uses its own subagent." width="100%">
+<img src="assets/how-it-works.jpg" alt="Claude has work to share and writes a brief instead of starting a subagent. It goes to whoever is free. They do it in their own app. Claude checks it. If one runs out, another takes over. If everyone is out, Claude uses its own subagent." width="100%">
 
 - **A hook** stops Claude's own subagent calls while a worker has limit left, and tells Claude what to do instead. If anything goes wrong in the hook, the call goes through.
 - **`bin/handoff`** picks the worker, starts its app, follows the app's own session record, and prints the final report for Claude.
@@ -168,6 +173,6 @@ python3 -m unittest discover tests
 The tests use stand-ins for the three workers, so they need no accounts and use no limits. They run on Linux and macOS for every change.
 
 <p align="center">
-  <img src="assets/logo.svg" alt="" width="56"><br>
+  <img src="assets/logo.png" alt="" width="72"><br>
   <sub><a href="LICENSE">MIT licensed</a>. Not affiliated with Anthropic, OpenAI, Google or OpenCode.<br>The Codex, Antigravity and OpenCode names and logos belong to their owners.</sub>
 </p>
