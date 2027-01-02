@@ -258,6 +258,19 @@ class Hooks(Case):
         other.chmod(0o755)
         self.assertIn(f": {HANDOFF} /path/to/brief.md", self.hook(prompt="look around")["permissionDecisionReason"])
 
+    def test_says_to_run_it_on_its_own(self):
+        # Claude Code matches a permission rule against every command in a Bash call. With a cat or a variable
+        # beside it, Bash(handoff *) doesn't apply, and auto mode has blocked the job as sending code away.
+        for said in (self.hook(prompt="look around")["permissionDecisionReason"], self.hook("--session-hook")["additionalContext"]):
+            self.assertIn("as the only command in that call", said)
+            self.assertIn("handoff was blocked", said)
+
+    def test_the_settings_that_setup_offers(self):
+        text = (HANDOFF.parents[1] / "skills/setup/SKILL.md").read_text(encoding="utf-8")
+        offered = json.loads(text.split("```json")[1].split("```")[0])
+        self.assertEqual(offered["permissions"]["allow"], ["Bash(handoff *)"])
+        self.assertEqual(offered["autoMode"]["allow"][0], "$defaults")  # without it, Claude Code's own rules are lost
+
     def test_lets_these_through(self):
         self.assertIsNone(self.hook(prompt="CLAUDE-ONLY: needs a browser"))
         self.assertIsNone(self.hook(prompt="x", subagent_type="web-fetch"))

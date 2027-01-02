@@ -9,12 +9,14 @@ allowed-tools: Bash(handoff *)
 
 The `handoff` command gives a job to another coding agent the user is signed in to, so it doesn't use their Claude limit. If the user gave a job here, hand off that one: $ARGUMENTS
 
-1. **Write a brief to a file** in your scratchpad or a temporary folder, as complete as a prompt for one of your own subagents. The worker can't see this conversation. Start with a short title line, since the user sees the brief in the worker's window. Then give the goal, the relevant files and folders, what is already known or ruled out, constraints, and how to check the result. Never include passwords, keys or other secrets.
-2. **Run it** with Bash and `run_in_background: true`:
+1. **Write a brief to a file** with the Write tool, in your scratchpad or a temporary folder, as complete as a prompt for one of your own subagents. The worker can't see this conversation. Start with a short title line, since the user sees the brief in the worker's window. Then give the goal, the relevant files and folders, what is already known or ruled out, constraints, and how to check the result. Never include passwords, keys or other secrets.
+2. **Run it** with Bash and `run_in_background: true`, as the only command in that call:
 
    ```
    handoff /path/to/brief.md
    ```
+
+   Put nothing before or after it: no `cd`, `cat`, variables, pipes or redirects. The permission rule `Bash(handoff *)` only matches the command on its own, and without a match auto mode can block the job.
 
    - `--read-only` for research, exploration and review.
    - `--dir FOLDER` if the project isn't the current folder. Needed for edits when you are in the home folder.
@@ -31,5 +33,6 @@ Workers can edit project files and run commands. Commits and pushes are switched
 
 - **Exit code 75:** no worker can take this job, because they're out of limit, not set up, or the folder is on the user's skip list. Use your own subagent.
 - **Exit code 1:** read the message. Look for partly done edits, then do the job yourself, or use your own subagent with `CLAUDE-ONLY: the workers failed` as the first line of its prompt. If the user closed the worker's window, ask before starting the job again.
+- **Auto mode or the user blocked it:** don't look for another way to send the job. Do it yourself, or use your own subagent with `CLAUDE-ONLY: handoff was blocked` as the first line of its prompt. Tell the user what was blocked, and that `/handoff:setup` can allow it.
 - **The job needs something only you have** (MCP servers, a browser, artifacts, your skills, or this conversation's history): use your own subagent, and start its prompt with `CLAUDE-ONLY: ` and the reason.
 - **No worker is set up:** offer the `/handoff:setup` skill.

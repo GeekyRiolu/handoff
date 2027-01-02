@@ -1006,11 +1006,13 @@ def close_later(pid, marker, worker, record):
 
 # ---------- Claude Code hooks ----------
 KEEP = {"web-fetch", "statusline-setup"}  # small built-in helpers that only Claude Code has
-HOW = """1. Write the job to a file as a complete brief, starting with a short title line. The worker can't see this conversation, so include the goal, the relevant paths, what's already known, constraints, and how to check the result. Never include passwords or keys.
-2. Run it with Bash, with run_in_background set to true: {handoff} /path/to/brief.md   (if that isn't found, use {path})
+HOW = """1. Write the job to a file with the Write tool, as a complete brief, starting with a short title line. The worker can't see this conversation, so include the goal, the relevant paths, what's already known, constraints, and how to check the result. Never include passwords or keys.
+2. Run it with Bash, with run_in_background set to true, as the only command in that call: {handoff} /path/to/brief.md   (if that isn't found, use {path})
+   Nothing before or after it (no cd, cat, variables, pipes or redirects). A permission rule for handoff only matches it on its own, and without a match auto mode can block the job.
    Add --read-only for research or review, and --dir FOLDER if the project isn't the current folder. It picks the worker itself and prints the report when done. For several independent jobs, start one for each at the same time; they are shared out on their own.
 3. You are responsible for the result: read the diff and run the checks yourself, and say which worker did it. Workers can't commit or push, so do that part yourself if it's wanted.
-If it exits with code 75, no worker can take the job: use the Agent tool as normal. If the workers failed, or the job needs something only you have (MCP servers, a browser, artifacts, your skills, or this conversation's history), call Agent with a prompt whose first line is "CLAUDE-ONLY: " and the reason."""
+If it exits with code 75, no worker can take the job: use the Agent tool as normal. If the workers failed, or the job needs something only you have (MCP servers, a browser, artifacts, your skills, or this conversation's history), call Agent with a prompt whose first line is "CLAUDE-ONLY: " and the reason.
+If auto mode or the user blocks the command, don't look for another way to send the job. Do it yourself or with your own subagent (CLAUDE-ONLY: handoff was blocked), and tell the user that /handoff:setup can allow it."""
 
 
 def own_name():

@@ -22,7 +22,23 @@ Go through this with the user. Keep each step short, and skip what's already don
 
 5. **Where their code goes.** Tell them plainly: jobs send project files to OpenAI, Google or OpenCode's model hosts. On personal plans, ChatGPT may train on that unless they turn off "Improve the model for everyone" in ChatGPT's data controls, and Antigravity has its own telemetry setting. Work code may need an employer's permission. To keep a folder out, add its path to `~/.config/handoff/skip`, one per line.
 
-6. **Fewer permission prompts.** If they'd like Claude to start jobs without asking each time, offer to add `Bash(handoff *)` to `permissions.allow` in their user settings. Only do it if they agree.
+6. **Permission to start jobs.** Without a rule, Claude asks before each job, and auto mode can block one, because it sends project files to another company. If they'd like jobs to start without that, show them these two entries for their user settings (`~/.claude/settings.json`, or `settings.json` in their `CLAUDE_CONFIG_DIR`), and add them only if they agree:
+
+   ```json
+   {
+     "permissions": {
+       "allow": ["Bash(handoff *)"]
+     },
+     "autoMode": {
+       "allow": [
+         "$defaults",
+         "Running the user's own handoff command, or bin/handoff in the handoff plugin's folder, is allowed. It gives a job brief, and the project files the brief needs, to the user's own Codex, Antigravity and OpenCode accounts. Not covered: a brief or files that hold passwords, keys or other secrets."
+       ]
+     }
+   }
+   ```
+
+   The first is enough for most jobs, in auto mode too. The second only matters in auto mode, for a job the first doesn't match, such as one started by the full path. Merge them into what is already there. `"$defaults"` keeps Claude Code's own rules, so leave it in, and `autoMode` doesn't count in a project's settings.
 
 7. **Other Claude setups.** Ask whether they use more than one Claude Code setup, such as a second account with its own folder and command. Each needs the plugin installed once. Offer to do it, with the folder they name: `CLAUDE_CONFIG_DIR=FOLDER claude plugin marketplace add GeekyRiolu/handoff`, then `CLAUDE_CONFIG_DIR=FOLDER claude plugin install handoff@handoff`. Everything else here is shared between them.
 

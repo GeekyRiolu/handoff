@@ -174,6 +174,7 @@ Run `handoff --doctor`, or ask Claude to. Common causes:
 | "Can't be sandboxed here" on Linux | Install the `bubblewrap` package. Ubuntu 24.04 and later also stop normal users from creating sandboxes by default |
 | No window opens | Windows work with tmux, Hyprland, common Linux terminals, Terminal and iTerm. Over SSH without tmux, jobs run in the background |
 | Claude asks permission for every job | Add `Bash(handoff *)` to `permissions.allow` in your Claude Code settings |
+| Auto mode blocks a job | Update to 0.1.3 or later, then add the same rule. `/handoff:setup` can do it for you, with one more for auto mode. To let a single job through, open `/permissions` and then **Recently blocked** |
 | A worker stopped working after an update | This was tested with Codex 0.180, Antigravity CLI 1.6 and OpenCode 2.6. OpenCode 1 doesn't work |
 
 Still stuck? [Open an issue](https://github.com/GeekyRiolu/handoff/issues) with what `handoff --doctor` prints.

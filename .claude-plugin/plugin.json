@@ -1,7 +1,7 @@
 {
   "name": "handoff",
   "displayName": "Handoff",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Save your Claude usage. Subagent work goes to your free Codex, Antigravity and OpenCode limits first, each in its own app where you can watch.",
   "author": { "name": "GeekyRiolu" },
   "homepage": "https://github.com/GeekyRiolu/handoff",
